@@ -2,10 +2,12 @@
 """Junta mareas (Instituto Hidrográfico de la Marina), oleaje y tiempo (Open-Meteo),
 predicción de playas y avisos (AEMET) para los lugares de lugares.json y escribe estado.json.
 
-Uso: python scripts/actualizar.py --salida out [--previo carpeta_con_cache.json]
+Uso: python3 scripts/actualizar.py --salida out [--previo previo] [--solo-si-cambia]
 Solo biblioteca estándar. La clave de AEMET va en la variable AEMET_API_KEY.
 """
 import argparse
+import gzip
+import hashlib
 import io
 import json
 import math
@@ -17,14 +19,14 @@ import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 RAIZ = Path(__file__).resolve().parent.parent
 MADRID = ZoneInfo("Europe/Madrid")
-AHORA = datetime.now(timezone.utc)
-UA = "mobilityastur-costa/1.0 (+https://github.com/mobilityastur/costa)"
+UA = "mobilityastur-costa/1.1 (+https://github.com/mobilityastur/costa)"
 URL_IHM = "https://ideihm.covam.es/api-ihm/getmarea?request=gettide&id={id}&format=json&month={mes}"
 URL_MARINA = "https://marine-api.open-meteo.com/v1/marine"
 URL_TIEMPO = "https://api.open-meteo.com/v1/forecast"
@@ -32,20 +34,47 @@ URL_AEMET_PLAYA = "https://opendata.aemet.es/opendata/api/prediccion/especifica/
 URL_AEMET_AVISOS = "https://opendata.aemet.es/opendata/api/avisos_cap/ultimoelaborado/area/63"
 HORAS = 72  # 3 días de previsión
 PASO_GRAFICO = 3  # el gráfico de oleaje va cada 3 h
-REFRESCO_AEMET_PLAYAS = timedelta(hours=3)
+REFRESCO_AEMET_PLAYAS = timedelta(hours=6)
 MAX_PLAYAS_POR_PASADA = 6
+CACHE_MAREAS_MAX = timedelta(hours=20)
+MAX_EDAD_SIN_PUSH = timedelta(minutes=55)
+
+VARS_MAR = [
+    "wave_height",
+    "wave_direction",
+    "wave_period",
+    "swell_wave_height",
+    "swell_wave_direction",
+    "swell_wave_period",
+    "sea_surface_temperature",
+]
+VARS_TIEMPO = [
+    "temperature_2m",
+    "apparent_temperature",
+    "wind_speed_10m",
+    "wind_direction_10m",
+    "wind_gusts_10m",
+    "weather_code",
+    "uv_index",
+    "precipitation_probability",
+]
+NIVELES = {"amarillo": 1, "naranja": 2, "rojo": 3}
 
 
 # ---------- utilidades ----------
 
 def descargar(url, cabeceras=None, intentos=3, espera=4):
-    h = {"User-Agent": UA, "Accept": "*/*"}
+    h = {"User-Agent": UA, "Accept": "*/*", "Accept-Encoding": "gzip"}
     h.update(cabeceras or {})
     ultimo = None
     for i in range(intentos):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=60) as r:
-                return r.read()
+                raw = r.read()
+                enc = (r.headers.get("Content-Encoding") or "").lower()
+                if "gzip" in enc and raw[:2] == b"\x1f\x8b":
+                    return gzip.decompress(raw)
+                return raw
         except Exception as e:  # noqa: BLE001
             ultimo = e
             print(f"  aviso: {url[:90]} intento {i + 1}: {e}", file=sys.stderr)
@@ -84,12 +113,39 @@ def redondear(v, n=1):
 
 # ---------- mareas (IHM) ----------
 
-def leer_mareas(estaciones):
+def mareas_vigentes(mareas_prev, estaciones, hora_prev_iso, ahora):
+    """Comprueba si las mareas cacheadas siguen siendo válidas (>= 6 días futuros y del día o < 20 h)."""
+    if not isinstance(mareas_prev, dict) or not estaciones:
+        return False
+    hora_prev = fecha(hora_prev_iso)
+    if not hora_prev or hora_prev > ahora:
+        return False
+    mismo_dia = hora_prev.astimezone(MADRID).date() == ahora.astimezone(MADRID).date()
+    if not mismo_dia and (ahora - hora_prev) >= CACHE_MAREAS_MAX:
+        return False
+    min_req = ahora - timedelta(hours=12)
+    max_req = ahora + timedelta(days=6)
+    for est in estaciones:
+        datos = mareas_prev.get(est["id"])
+        if not isinstance(datos, dict):
+            return False
+        extremos = datos.get("extremos") or []
+        if len(extremos) < 12:
+            return False
+        tiempos = [fecha(e.get("t")) for e in extremos]
+        tiempos = [t for t in tiempos if t is not None]
+        if not tiempos or min(tiempos) > min_req or max(tiempos) < max_req:
+            return False
+    return True
+
+
+def leer_mareas(estaciones, ahora=None):
     """Pleamares y bajamares desde ayer hasta dentro de 8 días. La API da la hora en UTC."""
-    hoy = AHORA.astimezone(MADRID).date()
+    ahora = ahora or datetime.now(timezone.utc)
+    hoy = ahora.astimezone(MADRID).date()
     meses = sorted({(hoy - timedelta(days=1)).strftime("%Y%m"), (hoy + timedelta(days=8)).strftime("%Y%m")})
-    desde = AHORA - timedelta(days=1, hours=12)
-    hasta = AHORA + timedelta(days=8)
+    desde = ahora - timedelta(days=1, hours=12)
+    hasta = ahora + timedelta(days=8)
     salida = {}
     for est in estaciones:
         extremos = []
@@ -98,15 +154,18 @@ def leer_mareas(estaciones):
             for m in j["mareas"]["datos"]["marea"]:
                 t = datetime.fromisoformat(f'{m["fecha"]}T{m["hora"]}').replace(tzinfo=timezone.utc)
                 if desde <= t <= hasta:
-                    extremos.append({"t": iso(t), "h": round(float(m["altura"]), 2),
-                                     "tipo": "pleamar" if m["tipo"].lower().startswith("plea") else "bajamar"})
+                    extremos.append({
+                        "t": iso(t),
+                        "h": round(float(m["altura"]), 2),
+                        "tipo": "pleamar" if m["tipo"].lower().startswith("plea") else "bajamar",
+                    })
         extremos.sort(key=lambda e: e["t"])
         salida[est["id"]] = {"id": est["id"], "nombre": est["nombre"], "extremos": extremos}
-        time.sleep(0.3)
+        time.sleep(0.2)
     return salida
 
 
-# ---------- Open-Meteo (varios puntos en una sola petición) ----------
+# ---------- Open-Meteo (varios puntos en una sola petición y deduplicación por celda) ----------
 
 def open_meteo(url, lugares, variables, extra=None):
     params = {
@@ -125,10 +184,11 @@ def open_meteo(url, lugares, variables, extra=None):
     return j
 
 
-def series(res, variables):
+def series(res, variables, ahora=None):
     """Recorta cada serie a las próximas HORAS horas empezando en la hora actual."""
+    ahora = ahora or datetime.now(timezone.utc)
     tiempos = [datetime.fromisoformat(t).replace(tzinfo=timezone.utc) for t in res["hourly"]["time"]]
-    inicio = AHORA.replace(minute=0, second=0, microsecond=0)
+    inicio = ahora.replace(minute=0, second=0, microsecond=0)
     i0 = next((i for i, t in enumerate(tiempos) if t >= inicio), 0)
     sal = {"t0": iso(tiempos[i0]), "paso": PASO_GRAFICO}
     for v in variables:
@@ -136,10 +196,22 @@ def series(res, variables):
     return sal
 
 
-VARS_MAR = ["wave_height", "wave_direction", "wave_period", "swell_wave_height", "swell_wave_direction",
-            "swell_wave_period", "sea_surface_temperature"]
-VARS_TIEMPO = ["temperature_2m", "apparent_temperature", "wind_speed_10m", "wind_direction_10m",
-               "wind_gusts_10m", "weather_code", "uv_index", "precipitation_probability"]
+def open_meteo_agrupado(url, lugares, variables, extra=None, paso_deg=0.04, ahora=None):
+    """Agrupa lugares cercanos por celda para no repetir coordenadas en Open-Meteo."""
+    if not lugares:
+        return []
+    buckets = {}
+    reps = []
+    mapa_rep = []
+    for l in lugares:
+        clave = (round(l["lat"] / paso_deg), round(l["lon"] / paso_deg))
+        if clave not in buckets:
+            buckets[clave] = len(reps)
+            reps.append(l)
+        mapa_rep.append(buckets[clave])
+    crudos = open_meteo(url, reps, variables, extra=extra)
+    elaborados = [series(r, variables, ahora=ahora) for r in crudos]
+    return [elaborados[idx] for idx in mapa_rep]
 
 
 # ---------- AEMET ----------
@@ -153,7 +225,8 @@ def aemet(url, clave):
     return descargar(meta["datos"])
 
 
-def leer_playa(codigo, clave):
+def leer_playa(codigo, clave, ahora=None):
+    ahora = ahora or datetime.now(timezone.utc)
     datos = aemet(URL_AEMET_PLAYA.format(codigo=codigo), clave)
     if datos is None:
         return None
@@ -175,10 +248,7 @@ def leer_playa(codigo, clave):
             "tAgua": (d.get("tAgua") or {}).get("valor1"),
             "uv": (d.get("uvMax") or {}).get("valor1"),
         })
-    return {"elaborado": j.get("elaborado"), "nombre": j.get("nombre"), "dias": dias, "descargado": iso(AHORA)}
-
-
-NIVELES = {"amarillo": 1, "naranja": 2, "rojo": 3}
+    return {"elaborado": j.get("elaborado"), "nombre": j.get("nombre"), "dias": dias, "descargado": iso(ahora)}
 
 
 def texto(el, nombre):
@@ -192,7 +262,8 @@ def hijos(el, nombre):
     return [c for c in el if c.tag.rsplit("}", 1)[-1] == nombre]
 
 
-def leer_cap(xml_bytes):
+def leer_cap(xml_bytes, ahora=None):
+    ahora = ahora or datetime.now(timezone.utc)
     raiz = ET.fromstring(xml_bytes)
     if (texto(raiz, "msgType") or "").lower() == "cancel":
         return []
@@ -205,7 +276,7 @@ def leer_cap(xml_bytes):
         if nivel not in NIVELES:
             continue
         fin = fecha(texto(info, "expires"))
-        if fin and fin < AHORA:
+        if fin and fin < ahora:
             continue
         inicio = fecha(texto(info, "onset")) or fecha(texto(info, "effective"))
         fen = params.get("AEMET-Meteoalerta fenomeno", "")
@@ -223,14 +294,23 @@ def leer_cap(xml_bytes):
                     pass
             zona = next((texto(g, "value") for g in hijos(area, "geocode")
                          if "zona" in (texto(g, "valueName") or "").lower()), None)
-            sal.append({"zona": zona, "zonaNombre": texto(area, "areaDesc"), "nivel": nivel,
-                        "nivelNum": NIVELES[nivel], "fenomeno": fen[:1].upper() + fen[1:],
-                        "texto": texto(info, "description"), "inicio": iso(inicio), "fin": iso(fin),
-                        "ahora": bool(inicio is None or inicio <= AHORA), "poligono": poli})
+            sal.append({
+                "zona": zona,
+                "zonaNombre": texto(area, "areaDesc"),
+                "nivel": nivel,
+                "nivelNum": NIVELES[nivel],
+                "fenomeno": fen[:1].upper() + fen[1:],
+                "texto": texto(info, "description"),
+                "inicio": iso(inicio),
+                "fin": iso(fin),
+                "ahora": bool(inicio is None or inicio <= ahora),
+                "poligono": poli,
+            })
     return sal
 
 
-def leer_avisos(clave):
+def leer_avisos(clave, ahora=None):
+    ahora = ahora or datetime.now(timezone.utc)
     datos = aemet(URL_AEMET_AVISOS, clave)
     if datos is None:
         return []
@@ -239,9 +319,9 @@ def leer_avisos(clave):
         with tarfile.open(fileobj=io.BytesIO(datos), mode="r:*") as tar:
             for m in tar.getmembers():
                 if m.isfile() and m.name.lower().endswith(".xml"):
-                    avisos.extend(leer_cap(tar.extractfile(m).read()))
+                    avisos.extend(leer_cap(tar.extractfile(m).read(), ahora=ahora))
     except tarfile.ReadError:
-        avisos.extend(leer_cap(datos))
+        avisos.extend(leer_cap(datos, ahora=ahora))
     # une tramos seguidos de un mismo aviso
     avisos.sort(key=lambda a: (a["zona"] or "", a["fenomeno"], a["nivelNum"], a["inicio"] or ""))
     unidos = []
@@ -249,7 +329,7 @@ def leer_avisos(clave):
         p = unidos[-1] if unidos else None
         if (p and (p["zona"], p["fenomeno"], p["nivel"]) == (a["zona"], a["fenomeno"], a["nivel"])
                 and p["fin"] and a["inicio"] and fecha(a["inicio"]) <= fecha(p["fin"]) + timedelta(minutes=2)):
-            if (fecha(a["fin"]) or AHORA) > (fecha(p["fin"]) or AHORA):
+            if (fecha(a["fin"]) or ahora) > (fecha(p["fin"]) or ahora):
                 p["fin"] = a["fin"]
             p["ahora"] = p["ahora"] or a["ahora"]
             continue
@@ -276,67 +356,208 @@ def cerca_de(lat, lon, poli, margen=0.04):
                for dy in (-margen, 0, margen) for dx in (-margen, 0, margen))
 
 
+def avisos_para_lugar(lat, lon, avisos):
+    """Devuelve los avisos activos/previstos para un punto evitando duplicados en límites de zona."""
+    mejores = {}
+    for a in avisos:
+        poli = a.get("poligono") or []
+        dentro = en_poligono(lat, lon, poli)
+        if not dentro and not cerca_de(lat, lon, poli):
+            continue
+        dist = 0.0 if dentro else min((distancia(lat, lon, py, px) for py, px in poli), default=999.0)
+        rank = (0 if dentro else 1, dist)
+        clave = (a.get("fenomeno"), a.get("nivel"), a.get("inicio"), a.get("fin"))
+        if clave not in mejores or rank < mejores[clave][0]:
+            mejores[clave] = (rank, {k: v for k, v in a.items() if k != "poligono"})
+    elegidos = [par[1] for par in mejores.values()]
+    elegidos.sort(key=lambda x: (not x["ahora"], -x["nivelNum"], x["inicio"] or "", x.get("zona") or ""))
+    return elegidos
+
+
+def id_aviso(a):
+    base = f'{a.get("fenomeno", "")}|{a.get("nivel", "")}|{a.get("inicio", "")}|{a.get("fin", "")}|{a.get("texto", "")}'
+    return hashlib.sha1(base.encode("utf-8")).hexdigest()[:10]
+
+
+def combinar_nombres_zona(nombres):
+    unicos = []
+    for n in nombres:
+        if n and n not in unicos:
+            unicos.append(n)
+    if not unicos:
+        return ""
+    if len(unicos) == 1:
+        return unicos[0]
+    norm = " | ".join(unicos).lower()
+    if "occidental asturiano" in norm and "oriental asturiano" in norm and len(unicos) == 2:
+        return "Litoral occidental y oriental asturiano"
+    limpios = [re.sub(r"^Costa\s*-\s*", "", n).strip() for n in unicos]
+    return " y ".join(limpios)
+
+
+def fusionar_banner(sal_lugares):
+    """Agrupa avisos idénticos entre zonas limítrofes para el banner y devuelve mapa clave->id."""
+    grupos = {}
+    orden = []
+    for l in sal_lugares:
+        for a in l["avisos"]:
+            aid = id_aviso(a)
+            if aid not in grupos:
+                grupos[aid] = {
+                    **a,
+                    "id": aid,
+                    "_nombres": [],
+                    "zonas": [],
+                }
+                orden.append(grupos[aid])
+            g = grupos[aid]
+            if a.get("zonaNombre") and a["zonaNombre"] not in g["_nombres"]:
+                g["_nombres"].append(a["zonaNombre"])
+            if l["zona"] not in g["zonas"]:
+                g["zonas"].append(l["zona"])
+    banner = []
+    for g in orden:
+        nombres = g.pop("_nombres")
+        g["zonaNombre"] = combinar_nombres_zona(nombres)
+        banner.append(g)
+    banner.sort(key=lambda a: (not a["ahora"], -a["nivelNum"], a["inicio"] or ""))
+    return banner
+
+
+# ---------- caché y comparación ----------
+
+def leer_cache_previo(dir_previo):
+    if not dir_previo:
+        return {}, None
+    p = Path(dir_previo)
+    cache_gz = p / "cache.json.gz"
+    cache_json = p / "cache.json"
+    previo = {}
+    if cache_gz.exists():
+        try:
+            with gzip.open(cache_gz, "rt", encoding="utf-8") as f:
+                previo = json.load(f)
+        except Exception:  # noqa: BLE001
+            previo = {}
+    elif cache_json.exists():
+        try:
+            previo = json.loads(cache_json.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            previo = {}
+    estado_prev = None
+    est_path = p / "estado.json"
+    if est_path.exists():
+        try:
+            estado_prev = json.loads(est_path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            estado_prev = None
+    return previo, estado_prev
+
+
+def firma_sin_reloj(estado):
+    copia = json.loads(json.dumps(estado, ensure_ascii=False))
+    copia.pop("actualizado", None)
+    for f in (copia.get("fuentes") or {}).values():
+        if isinstance(f, dict):
+            f.pop("hora", None)
+            f.pop("cache", None)
+    return copia
+
+
+def debe_omitir_push(estado_nuevo, estado_prev, ahora):
+    if not estado_prev:
+        return False
+    prev_ts = fecha(estado_prev.get("actualizado"))
+    if not prev_ts or (ahora - prev_ts) >= MAX_EDAD_SIN_PUSH:
+        return False
+    return firma_sin_reloj(estado_nuevo) == firma_sin_reloj(estado_prev)
+
+
 # ---------- composición ----------
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--salida", default="out")
-    ap.add_argument("--previo", default=None)
-    args = ap.parse_args()
-    salida = Path(args.salida)
-    salida.mkdir(parents=True, exist_ok=True)
-    conf = json.loads((RAIZ / "lugares.json").read_text(encoding="utf-8"))
+def construir_estado(conf, previo=None, clave="", ahora=None):
+    ahora = ahora or datetime.now(timezone.utc)
     lugares, estaciones = conf["lugares"], conf["estacionesMarea"]
-
-    previo = {}
-    if args.previo and (Path(args.previo) / "cache.json").exists():
-        try:
-            previo = json.loads((Path(args.previo) / "cache.json").read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            previo = {}
+    previo = previo or {}
     cache_prev, fuentes_prev = previo.get("_cache", {}), previo.get("fuentes", {})
     fuentes, cache = {}, {}
 
-    def fuente(nombre, fn):
+    def ejecutar_fuente(nombre, fn):
         try:
-            cache[nombre] = fn()
-            fuentes[nombre] = {"ok": True, "hora": iso(AHORA)}
+            return nombre, fn(), {"ok": True, "hora": iso(ahora)}, None
         except Exception as e:  # noqa: BLE001
-            print(f"ERROR {nombre}: {e}", file=sys.stderr)
-            ant = fuentes_prev.get(nombre, {})
-            fuentes[nombre] = {"ok": False, "hora": ant.get("hora"), "error": str(e)[:200]}
-            cache[nombre] = cache_prev.get(nombre)
-        print(f"{nombre}: {fuentes[nombre]}")
+            return nombre, None, None, e
 
-    fuente("mareas", lambda: leer_mareas(estaciones))
-    fuente("mar", lambda: [series(r, VARS_MAR) for r in
-                           open_meteo(URL_MARINA, lugares, VARS_MAR, {"cell_selection": "sea"})])
-    fuente("tiempo", lambda: [series(r, VARS_TIEMPO) for r in open_meteo(URL_TIEMPO, lugares, VARS_TIEMPO)])
+    def registrar_fallo(nombre, err):
+        print(f"ERROR {nombre}: {err}", file=sys.stderr)
+        ant = fuentes_prev.get(nombre, {})
+        fuentes[nombre] = {"ok": False, "hora": ant.get("hora"), "error": str(err)[:200]}
+        cache[nombre] = cache_prev.get(nombre)
 
-    clave = os.environ.get("AEMET_API_KEY", "").strip()
+    tareas = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ant_mareas = fuentes_prev.get("mareas", {})
+        if mareas_vigentes(cache_prev.get("mareas"), estaciones, ant_mareas.get("hora"), ahora):
+            cache["mareas"] = cache_prev["mareas"]
+            fuentes["mareas"] = {"ok": True, "hora": ant_mareas.get("hora"), "cache": True}
+            print(f"mareas: {fuentes['mareas']}")
+        else:
+            tareas["mareas"] = pool.submit(ejecutar_fuente, "mareas", lambda: leer_mareas(estaciones, ahora=ahora))
+
+        tareas["mar"] = pool.submit(
+            ejecutar_fuente,
+            "mar",
+            lambda: open_meteo_agrupado(
+                URL_MARINA, lugares, VARS_MAR, {"cell_selection": "sea"}, paso_deg=0.04, ahora=ahora
+            ),
+        )
+        tareas["tiempo"] = pool.submit(
+            ejecutar_fuente,
+            "tiempo",
+            lambda: open_meteo_agrupado(URL_TIEMPO, lugares, VARS_TIEMPO, paso_deg=0.03, ahora=ahora),
+        )
+        if clave:
+            tareas["avisos"] = pool.submit(ejecutar_fuente, "avisos", lambda: leer_avisos(clave, ahora=ahora))
+
+        for nombre, fut in tareas.items():
+            _, res, meta, err = fut.result()
+            if err is None:
+                cache[nombre] = res
+                fuentes[nombre] = meta
+            else:
+                registrar_fallo(nombre, err)
+            print(f"{nombre}: {fuentes[nombre]}")
+
     if clave:
-        fuente("avisos", lambda: leer_avisos(clave))
-        # la predicción de playas cambia poco: se pide cada 3 horas y si no se reutiliza
+        # la predicción de playas cambia poco: se pide cada 6 horas y secuencialmente para no saturar AEMET
         playas_prev = cache_prev.get("playas") or {}
+
         def playas():
-            # La clave de AEMET se comparte con la app de carreteras: se renuevan como mucho
-            # MAX_PLAYAS_POR_PASADA playas en cada ejecución (las más antiguas primero), espaciadas.
-            res = {c: p for c, p in playas_prev.items()}
+            res = dict(playas_prev)
             codigos = [l["aemet"] for l in lugares if l.get("aemet")]
+
             def edad(c):
                 p = playas_prev.get(c)
                 return fecha(p.get("descargado")) if p and p.get("descargado") else datetime.min.replace(tzinfo=timezone.utc)
-            pendientes = [c for c in sorted(codigos, key=edad) if AHORA - edad(c) >= REFRESCO_AEMET_PLAYAS]
+
+            pendientes = [c for c in sorted(codigos, key=edad) if ahora - edad(c) >= REFRESCO_AEMET_PLAYAS]
             for c in pendientes[:MAX_PLAYAS_POR_PASADA]:
                 try:
-                    res[c] = leer_playa(c, clave) or res.get(c)
+                    res[c] = leer_playa(c, clave, ahora=ahora) or res.get(c)
                 except Exception as e:  # noqa: BLE001
                     print(f"  playa {c}: {e}", file=sys.stderr)
                     if "429" in str(e):
                         break
                 time.sleep(3)
             return {c: res[c] for c in codigos if res.get(c)}
-        fuente("playas", playas)
+
+        _, res, meta, err = ejecutar_fuente("playas", playas)
+        if err is None:
+            cache["playas"] = res
+            fuentes["playas"] = meta
+        else:
+            registrar_fallo("playas", err)
+        print(f"playas: {fuentes['playas']}")
     else:
         for n in ("avisos", "playas"):
             fuentes[n] = {"ok": False, "hora": None, "error": "Falta el secreto AEMET_API_KEY"}
@@ -353,42 +574,60 @@ def main():
         ref = l.get("marea") or min(estaciones, key=lambda e: distancia(l["lat"], l["lon"], e["lat"], e["lon"]))["id"]
         m = mar[i] if i < len(mar) else None
         t = tiempo[i] if i < len(tiempo) else None
-        av = [{k: v for k, v in a.items() if k != "poligono"} for a in avisos
-              if cerca_de(l["lat"], l["lon"], a["poligono"])]
+        av = avisos_para_lugar(l["lat"], l["lon"], avisos)
         sal_lugares.append({
             **{k: l[k] for k in ("id", "nombre", "tipo", "municipio", "zona", "lat", "lon")},
-            "marea": ref, "webcams": l.get("webcams") or [],
-            "mar": m, "tiempo": t,
+            "marea": ref,
+            "webcams": l.get("webcams") or [],
+            "mar": m,
+            "tiempo": t,
             "aemet": playas.get(l.get("aemet")) if l.get("aemet") else None,
             "tieneAemet": bool(l.get("aemet")),
             "avisos": av,
+            "avisoIds": [id_aviso(a) for a in av],
         })
 
-    # avisos para el banner: los que afectan a algún lugar, con la lista de zonas de costa
-    vistos, banner = {}, []
-    for l in sal_lugares:
-        for a in l["avisos"]:
-            k = (a["zona"], a["fenomeno"], a["inicio"])
-            if k not in vistos:
-                vistos[k] = {**a, "zonas": []}
-                banner.append(vistos[k])
-            if l["zona"] not in vistos[k]["zonas"]:
-                vistos[k]["zonas"].append(l["zona"])
-    banner.sort(key=lambda a: (not a["ahora"], -a["nivelNum"], a["inicio"] or ""))
-
+    banner = fusionar_banner(sal_lugares)
     estado = {
-        "actualizado": iso(AHORA),
+        "actualizado": iso(ahora),
         "fuentes": fuentes,
         "zonas": conf["zonas"],
         "mareas": mareas,
         "avisos": banner,
         "lugares": sal_lugares,
     }
-    (salida / "estado.json").write_text(json.dumps(estado, ensure_ascii=False, separators=(",", ":")),
-                                        encoding="utf-8")
-    (salida / "cache.json").write_text(json.dumps({"_cache": cache, "fuentes": fuentes}, ensure_ascii=False),
-                                       encoding="utf-8")
-    print(f"ok: {len(sal_lugares)} lugares, {len(mareas)} estaciones de marea, {len(banner)} avisos")
+    return estado, cache, fuentes
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--salida", default="out")
+    ap.add_argument("--previo", default=None)
+    ap.add_argument("--solo-si-cambia", action="store_true")
+    ap.add_argument("--ahora", default=None, help="Marca temporal ISO UTC opcional (para pruebas)")
+    args = ap.parse_args()
+
+    ahora = fecha(args.ahora) if args.ahora else datetime.now(timezone.utc)
+    salida = Path(args.salida)
+    salida.mkdir(parents=True, exist_ok=True)
+    conf = json.loads((RAIZ / "lugares.json").read_text(encoding="utf-8"))
+
+    previo, estado_prev = leer_cache_previo(args.previo)
+    clave = os.environ.get("AEMET_API_KEY", "").strip()
+    estado, cache, fuentes = construir_estado(conf, previo=previo, clave=clave, ahora=ahora)
+
+    (salida / "estado.json").write_text(
+        json.dumps(estado, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    with gzip.open(salida / "cache.json.gz", "wt", encoding="utf-8") as f:
+        json.dump({"_cache": cache, "fuentes": fuentes}, f, ensure_ascii=False, separators=(",", ":"))
+
+    if args.solo_si_cambia and debe_omitir_push(estado, estado_prev, ahora):
+        (salida / "NO_PUSH").write_text("sin cambios\n", encoding="utf-8")
+        print("sin cambios relevantes: se marca NO_PUSH")
+
+    print(f"ok: {len(estado['lugares'])} lugares, {len(estado['mareas'])} estaciones de marea, {len(estado['avisos'])} avisos")
 
 
 if __name__ == "__main__":
