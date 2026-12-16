@@ -272,7 +272,7 @@ class TestCacheYAgrupacion(unittest.TestCase):
         }]
 
         with patch.object(actualizar, "leer_mareas", return_value=mareas), \
-             patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]), \
+             patch.object(actualizar, "open_meteo", side_effect=lambda url, *a, **kw: mock_mar if url == actualizar.URL_MARINA else mock_tie), \
              patch.object(actualizar, "leer_accesos", return_value=[]):
             e1, c1, f1 = actualizar.construir_estado(conf, previo={}, clave="", ahora=ahora)
 
@@ -297,7 +297,7 @@ class TestCacheYAgrupacion(unittest.TestCase):
 
             ahora2 = ahora + timedelta(minutes=30)
             with patch.object(actualizar, "leer_mareas", side_effect=AssertionError("No debe llamar IHM")), \
-                 patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]), \
+                 patch.object(actualizar, "open_meteo", side_effect=lambda url, *a, **kw: mock_mar if url == actualizar.URL_MARINA else mock_tie), \
                  patch.object(actualizar, "leer_accesos", return_value=[]):
                 e2, _, _ = actualizar.construir_estado(conf, previo=prev_gz, clave="", ahora=ahora2)
             self.assertTrue(e2["fuentes"]["mareas"].get("cache"))
@@ -351,7 +351,7 @@ class TestCacheYAgrupacion(unittest.TestCase):
         mock_tie = [{"hourly": {"time": horas, **{v: [15.0] * len(horas) for v in actualizar.VARS_TIEMPO}}}]
 
         with patch.object(actualizar, "leer_mareas", return_value=mareas), \
-             patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]), \
+             patch.object(actualizar, "open_meteo", side_effect=lambda url, *a, **kw: mock_mar if url == actualizar.URL_MARINA else mock_tie), \
              patch.object(actualizar, "leer_accesos", return_value=incs):
             est, _, _ = actualizar.construir_estado(conf, previo={}, clave="", ahora=ahora)
         # Solo entra id="1" (~2.7 km de San Lorenzo); id="3" (Pajares, >60 km) queda fuera
@@ -360,7 +360,7 @@ class TestCacheYAgrupacion(unittest.TestCase):
 
         # Si falla leer_accesos, no rompe mareas/mar/tiempo
         with patch.object(actualizar, "leer_mareas", return_value=mareas), \
-             patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]), \
+             patch.object(actualizar, "open_meteo", side_effect=lambda url, *a, **kw: mock_mar if url == actualizar.URL_MARINA else mock_tie), \
              patch.object(actualizar, "leer_accesos", side_effect=RuntimeError("timeout carretera")):
             est_err, _, _ = actualizar.construir_estado(conf, previo={}, clave="", ahora=ahora)
         self.assertFalse(est_err["fuentes"]["accesos"]["ok"])
