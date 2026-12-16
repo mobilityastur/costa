@@ -79,9 +79,10 @@ class TestLugaresJson(unittest.TestCase):
             if "marea" in l:
                 self.assertIn(l["marea"], est_set, l["id"])
             cams = l.get("webcams") or []
-            self.assertTrue(len(cams) >= 1, f"{l['id']} sin webcam")
+            self.assertIsInstance(cams, list, f"{l['id']} webcams inválidas")
             for cam in cams:
                 self.assertTrue(cam["url"].startswith("https://"), cam["url"])
+                self.assertNotIn("camaramar.com", cam["url"], cam["url"])
                 self.assertTrue(cam.get("nombre"))
                 self.assertTrue(cam.get("fuente"))
         self.assertEqual(len(ids), len(set(ids)), "IDs de lugares duplicados")

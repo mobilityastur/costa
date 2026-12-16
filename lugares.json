@@ -256,13 +256,7 @@
       "orientacion": 355,
       "mareaOptima": "baja/media",
       "fondo": "arena",
-      "webcams": [
-        {
-          "url": "https://www.camaramar.com/webcam/playa-de-otur",
-          "nombre": "Playa de Otur",
-          "fuente": "Camaramar"
-        }
-      ]
+      "webcams": []
     },
     {
       "id": "luarca",
@@ -300,13 +294,7 @@
       "orientacion": 5,
       "mareaOptima": "baja/media",
       "fondo": "arena",
-      "webcams": [
-        {
-          "url": "https://www.camaramar.com/webcam/playa-de-cueva",
-          "nombre": "Playa de Cueva",
-          "fuente": "Camaramar"
-        }
-      ]
+      "webcams": []
     },
     {
       "id": "cadavedo",
