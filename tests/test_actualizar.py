@@ -1,14 +1,13 @@
 import gzip
 import io
 import json
+import sys
 import tarfile
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
-
-import sys
 
 RAIZ = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(RAIZ / "scripts"))
@@ -61,8 +60,11 @@ class TestLugaresJson(unittest.TestCase):
         zonas_validas = {z["id"] for z in conf["zonas"]}
         est_ids = [e["id"] for e in conf["estacionesMarea"]]
         self.assertEqual(len(est_ids), len(set(est_ids)), "IDs de estación duplicados")
+        for e in conf["estacionesMarea"]:
+            self.assertIsInstance(e.get("amp100"), (int, float), e["id"])
         est_set = set(est_ids)
 
+        self.assertEqual(len(conf["lugares"]), 42)
         ids = []
         for l in conf["lugares"]:
             ids.append(l["id"])
@@ -70,9 +72,15 @@ class TestLugaresJson(unittest.TestCase):
             self.assertIn(l["tipo"], ("playa", "puerto"), l["id"])
             self.assertTrue(43.3 <= l["lat"] <= 43.7, l["id"])
             self.assertTrue(-7.2 <= l["lon"] <= -4.4, l["id"])
+            self.assertIsInstance(l.get("orientacion"), int, l["id"])
+            self.assertTrue(0 <= l["orientacion"] < 360, l["id"])
+            self.assertTrue(l.get("mareaOptima"), l["id"])
+            self.assertTrue(l.get("fondo"), l["id"])
             if "marea" in l:
                 self.assertIn(l["marea"], est_set, l["id"])
-            for cam in l.get("webcams") or []:
+            cams = l.get("webcams") or []
+            self.assertTrue(len(cams) >= 1, f"{l['id']} sin webcam")
+            for cam in cams:
                 self.assertTrue(cam["url"].startswith("https://"), cam["url"])
                 self.assertTrue(cam.get("nombre"))
                 self.assertTrue(cam.get("fuente"))
@@ -151,21 +159,19 @@ class TestAvisosCapYLimites(unittest.TestCase):
         with patch.object(actualizar, "aemet", return_value=tar):
             avisos = actualizar.leer_avisos("clave", ahora=ahora)
 
-        # Salinas (43.58, -5.96) está dentro del polígono occidental y a 0.01° del oriental
         av_salinas = actualizar.avisos_para_lugar(43.58, -5.96, avisos)
         self.assertEqual(len(av_salinas), 1)
         self.assertEqual(av_salinas[0]["zona"], "633301C")
 
-        # Gijón (43.544, -5.654) está en oriental
         av_gijon = actualizar.avisos_para_lugar(43.544, -5.654, avisos)
         self.assertEqual(len(av_gijon), 1)
         self.assertEqual(av_gijon[0]["zona"], "633302C")
 
         banner = actualizar.fusionar_banner([
-            {"zona": "occidental", "avisos": actualizar.avisos_para_lugar(43.5562, -7.004, avisos)},
-            {"zona": "central", "avisos": av_salinas},
-            {"zona": "central", "avisos": av_gijon},
-            {"zona": "oriental", "avisos": actualizar.avisos_para_lugar(43.533, -5.378, avisos)},
+            ({"zona": "occidental"}, actualizar.avisos_para_lugar(43.5562, -7.004, avisos)),
+            ({"zona": "central"}, av_salinas),
+            ({"zona": "central"}, av_gijon),
+            ({"zona": "oriental"}, actualizar.avisos_para_lugar(43.533, -5.378, avisos)),
         ])
         self.assertEqual(len(banner), 1)
         self.assertEqual(banner[0]["zonas"], ["occidental", "central", "oriental"])
@@ -183,93 +189,115 @@ class TestCacheYAgrupacion(unittest.TestCase):
             t += timedelta(hours=6, minutes=12)
         return {"6": {"id": "6", "nombre": "Gijón", "extremos": ext}}
 
+    def _horas_con_pasado(self, ahora):
+        inicio_ayer = (ahora - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return [(inicio_ayer + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00") for h in range(120)]
+
     def test_mareas_vigentes_hit_y_miss(self):
         ahora = datetime(2026, 12, 16, 11, 30, tzinfo=timezone.utc)
-        ests = [{"id": "6", "nombre": "Gijón", "lat": 43.55, "lon": -5.69}]
+        ests = [{"id": "6", "nombre": "Gijón", "lat": 43.55, "lon": -5.69, "amp100": 3.95}]
         mareas = self._mareas_ejemplo(ahora)
 
         self.assertTrue(actualizar.mareas_vigentes(mareas, ests, "2026-12-16T06:00:00Z", ahora))
-        # Otro día pero < 20h y con cobertura >= 6 días
         self.assertTrue(actualizar.mareas_vigentes(mareas, ests, "2026-12-15T20:00:00Z", ahora))
-        # > 20h y otro día
         self.assertFalse(actualizar.mareas_vigentes(mareas, ests, "2026-12-15T10:00:00Z", ahora))
-        # Falta una estación
         self.assertFalse(actualizar.mareas_vigentes(
             mareas, ests + [{"id": "5", "nombre": "Ribadesella", "lat": 43.46, "lon": -5.06}],
             "2026-12-16T06:00:00Z", ahora,
         ))
 
-    def test_open_meteo_agrupado_deduplica_celdas(self):
+    def test_open_meteo_agrupado_y_series_enriquecidas(self):
         ahora = datetime(2026, 12, 16, 11, 30, tzinfo=timezone.utc)
         conf = json.loads((RAIZ / "lugares.json").read_text(encoding="utf-8"))
         lugares = conf["lugares"]
-        horas = [(ahora.replace(minute=0, second=0, microsecond=0) + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00")
-                 for h in range(80)]
+        horas = self._horas_con_pasado(ahora)
         llamadas = []
 
         def fake_open_meteo(url, reps, variables, extra=None):
             llamadas.append(len(reps))
-            return [
-                {"hourly": {"time": horas, **{v: [round(1.0 + i * 0.1, 1)] * len(horas) for v in variables}}}
-                for i, _ in enumerate(reps)
-            ]
+            out = []
+            for i, _ in enumerate(reps):
+                h_map = {v: [round(1.0 + i * 0.1, 1)] * len(horas) for v in variables}
+                if "pressure_msl" in variables:
+                    h_map["pressure_msl"] = [1015.0 + idx * 0.5 for idx in range(len(horas))]
+                item = {"hourly": {"time": horas, **h_map}}
+                if (extra or {}).get("daily"):
+                    item["daily"] = {
+                        "time": ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"],
+                        "sunrise": ["2026-12-15T07:50", "2026-12-16T07:51", "2026-12-17T07:52", "2026-12-18T07:53"],
+                        "sunset": ["2026-12-15T16:48", "2026-12-16T16:48", "2026-12-17T16:49", "2026-12-18T16:49"],
+                    }
+                out.append(item)
+            return out
 
         with patch.object(actualizar, "open_meteo", side_effect=fake_open_meteo):
-            res = actualizar.open_meteo_agrupado(
+            res_mar = actualizar.open_meteo_agrupado(
                 actualizar.URL_MARINA, lugares, actualizar.VARS_MAR, paso_deg=0.04, ahora=ahora
             )
+            res_tie = actualizar.open_meteo_agrupado(
+                actualizar.URL_TIEMPO, lugares, actualizar.VARS_TIEMPO,
+                {"past_days": 1, "forecast_days": 4, "daily": "sunrise,sunset"}, paso_deg=0.03, ahora=ahora,
+            )
 
-        self.assertEqual(len(res), len(lugares))
-        self.assertEqual(len(llamadas), 1)
+        self.assertEqual(len(res_mar), len(lugares))
         self.assertLess(llamadas[0], len(lugares))
-        by_id = {l["id"]: res[i] for i, l in enumerate(lugares)}
+        by_id = {l["id"]: res_mar[i] for i, l in enumerate(lugares)}
         self.assertEqual(by_id["tapia"]["wave_height"], by_id["anguileiro"]["wave_height"])
+        self.assertEqual(len(by_id["tapia"]["sea_surface_temperature"]), 1)
+        self.assertEqual(res_tie[0]["presionCambio3h"], 1.5)
+        self.assertEqual(len(res_tie[0]["_sol"]), 3)
+        self.assertEqual(res_tie[0]["_sol"][0]["dia"], "2026-12-16")
 
-    def test_solo_si_cambia_y_cache_gz_y_legado(self):
+    def test_construir_estado_campos_nuevos_y_solo_si_cambia(self):
         ahora = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
         conf = {
             "zonas": [{"id": "central", "nombre": "Central"}],
-            "estacionesMarea": [{"id": "6", "nombre": "Gijón", "lat": 43.558, "lon": -5.698}],
+            "estacionesMarea": [{"id": "6", "nombre": "Gijón", "lat": 43.558, "lon": -5.698, "amp100": 3.95}],
             "lugares": [{
                 "id": "gijon", "nombre": "Puerto de Gijón", "tipo": "puerto",
                 "municipio": "Gijón", "zona": "central", "lat": 43.5455, "lon": -5.664, "marea": "6",
+                "orientacion": 355, "mareaOptima": "todas", "fondo": "puerto",
             }],
         }
         mareas = self._mareas_ejemplo(ahora)
-        horas = [(ahora.replace(minute=0, second=0, microsecond=0) + timedelta(hours=h)).strftime("%Y-%m-%dT%H:00")
-                 for h in range(80)]
+        horas = self._horas_con_pasado(ahora)
         mock_mar = [{"hourly": {"time": horas, **{v: [1.5] * len(horas) for v in actualizar.VARS_MAR}}}]
-        mock_tie = [{"hourly": {"time": horas, **{v: [15.0] * len(horas) for v in actualizar.VARS_TIEMPO}}}]
+        mock_tie = [{
+            "hourly": {"time": horas, **{v: [1012.0 if v == "pressure_msl" else 15.0] * len(horas) for v in actualizar.VARS_TIEMPO}},
+            "daily": {
+                "time": ["2026-12-16", "2026-12-17", "2026-12-18"],
+                "sunrise": ["2026-12-16T07:51", "2026-12-17T07:52", "2026-12-18T07:53"],
+                "sunset": ["2026-12-16T16:48", "2026-12-17T16:49", "2026-12-18T16:49"],
+            },
+        }]
 
         with patch.object(actualizar, "leer_mareas", return_value=mareas), \
              patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]):
             e1, c1, f1 = actualizar.construir_estado(conf, previo={}, clave="", ahora=ahora)
 
+        self.assertEqual(e1["mareas"]["6"]["amp100"], 3.95)
+        self.assertIn("central", e1["sol"])
+        lug = e1["lugares"][0]
+        self.assertEqual(lug["orientacion"], 355)
+        self.assertIn("avisoIds", lug)
+        self.assertNotIn("avisos", lug)
+        self.assertNotIn("_sol", lug["tiempo"])
+        self.assertEqual(len(lug["mar"]["sea_surface_temperature"]), 1)
+
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
-            # Legado cache.json sin comprimir
-            (p / "cache.json").write_text(json.dumps({"_cache": c1, "fuentes": f1}), encoding="utf-8")
-            (p / "estado.json").write_text(json.dumps(e1), encoding="utf-8")
-            prev_leg, est_prev = actualizar.leer_cache_previo(p)
-            self.assertIn("mareas", prev_leg["_cache"])
-            self.assertEqual(est_prev["actualizado"], actualizar.iso(ahora))
-
-            # Nuevo cache.json.gz tiene prioridad
-            (p / "cache.json").unlink()
             with gzip.open(p / "cache.json.gz", "wt", encoding="utf-8") as gz:
                 json.dump({"_cache": c1, "fuentes": f1}, gz)
-            prev_gz, _ = actualizar.leer_cache_previo(p)
-            self.assertIn("mareas", prev_gz["_cache"])
+            (p / "estado.json").write_text(json.dumps(e1), encoding="utf-8")
+            prev_gz, est_prev = actualizar.leer_cache_previo(p)
 
-            # 30 min después, mismos datos, caché de mareas: debe omitir push
             ahora2 = ahora + timedelta(minutes=30)
             with patch.object(actualizar, "leer_mareas", side_effect=AssertionError("No debe llamar IHM")), \
                  patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]):
                 e2, _, _ = actualizar.construir_estado(conf, previo=prev_gz, clave="", ahora=ahora2)
             self.assertTrue(e2["fuentes"]["mareas"].get("cache"))
+            self.assertEqual(e2["mareas"]["6"]["amp100"], 3.95)
             self.assertTrue(actualizar.debe_omitir_push(e2, est_prev, ahora2))
-
-            # A los 60 min (>= 55 min), aunque no cambie nada, sí publica para mantener frescura
             self.assertFalse(actualizar.debe_omitir_push(e2, est_prev, ahora + timedelta(minutes=60)))
 
 

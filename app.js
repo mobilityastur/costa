@@ -1,7 +1,8 @@
 "use strict";
 
 // Datos generados por la tarea programada del repo (rama "datos").
-const URL_DATOS = location.hostname === "localhost" || location.hostname === "127.0.0.1"
+const ES_BROWSER = typeof document !== "undefined" && typeof location !== "undefined";
+const URL_DATOS = ES_BROWSER && (location.hostname === "localhost" || location.hostname === "127.0.0.1")
   ? "data/estado.json"
   : "https://raw.githubusercontent.com/mobilityastur/costa/datos/estado.json";
 const REFRESCO_MS = 5 * 60 * 1000;
@@ -12,8 +13,8 @@ const LEAFLET_CSS_SRI = "sha512-h9FcoyWjHcOcmEVkxOfTLnmZFWIH0iZhZT1H2TbOq55xssQG
 const LEAFLET_JS = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js";
 const LEAFLET_JS_SRI = "sha512-puJW3E/qXDqYp9IfhAI54BJEaWIfloJ7JWs7OeD5i6ruC9JZL1gERT1wjtwXFlh7CjE7ZJ+/vcRZRkIYIb6p4g==";
 
-const vista = document.getElementById("vista");
-const appEl = document.querySelector(".app");
+const vista = ES_BROWSER ? document.getElementById("vista") : null;
+const appEl = ES_BROWSER ? document.querySelector(".app") : null;
 let estado = null;
 let mapa = null;
 let capaBase = null;
@@ -27,10 +28,12 @@ let zona = leer("costa:zona") || "central";
 let estacionMareas = leer("costa:estacion") || "6";
 let estacionInicio = null;
 let favs = leerJson("costa:favs", []);
+let modo = leer("costa:modo") || "bano";
+if (!["bano", "surf", "pesca"].includes(modo)) modo = "bano";
 let camFiltro = { q: "", zona: "todas", tipo: "todos" };
 
-function leer(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
-function guardar(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* sin almacenamiento */ } }
+function leer(k) { try { return typeof localStorage !== "undefined" ? localStorage.getItem(k) : null; } catch (e) { return null; } }
+function guardar(k, v) { try { if (typeof localStorage !== "undefined") localStorage.setItem(k, v); } catch (e) { /* sin almacenamiento */ } }
 function leerJson(k, def) { try { const v = JSON.parse(leer(k) || "null"); return v ?? def; } catch (e) { return def; } }
 
 // ---------- utilidades ----------
@@ -61,6 +64,7 @@ const ICO = {
   refrescar: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6"/></svg>',
   sol: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
   luna: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+  alerta: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01"/></svg>',
 };
 const CIELO = {
   0: "Despejado", 1: "Poco nuboso", 2: "Nubes y claros", 3: "Cubierto", 45: "Niebla", 48: "Niebla",
@@ -94,9 +98,94 @@ function nombreDia(d, corto = false) {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+// ---------- cálculos de surf y pesca ----------
+function coeficienteMarea(est, dia = new Date()) {
+  if (!est?.extremos?.length) return null;
+  const t0 = inicioDia(dia), t1 = t0 + 86400000;
+  let lista = est.extremos.filter((e) => { const t = new Date(e.t).getTime(); return t >= t0 && t < t1; });
+  if (lista.length < 2) lista = est.extremos.filter((e) => { const t = new Date(e.t).getTime(); return t >= t0 - 21600000 && t < t1 + 21600000; });
+  const pleas = lista.filter((e) => e.tipo === "pleamar").map((e) => e.h);
+  const bajas = lista.filter((e) => e.tipo === "bajamar").map((e) => e.h);
+  if (!pleas.length || !bajas.length) return null;
+  const amp = Math.max(...pleas) - Math.min(...bajas);
+  const coef = Math.min(120, Math.max(20, Math.round((amp / (est.amp100 || 3.9)) * 100)));
+  const tag = coef >= 95 ? "Marea muy viva" : coef >= 75 ? "Marea viva" : coef >= 50 ? "Marea media" : "Marea muerta";
+  return { coef, tag, amp };
+}
+
+function faseLunar(fecha = new Date()) {
+  const EPOCH = Date.UTC(2000, 0, 6, 18, 14, 0);
+  const CICLO = 29.53058867;
+  const f = ((((fecha.getTime() - EPOCH) / 86400000) / CICLO) % 1 + 1) % 1;
+  const ilum = Math.round(((1 - Math.cos(2 * Math.PI * f)) / 2) * 100);
+  const idx = Math.floor((f + 0.0625) * 8) % 8;
+  const nombres = ["Luna nueva", "Creciente", "Cuarto creciente", "Gibosa creciente", "Luna llena", "Gibosa menguante", "Cuarto menguante", "Menguante"];
+  const iconos = ["🌑", "🌒", "🌓", "🌔", "🌕", "🌖", "🌗", "🌘"];
+  return { nombre: nombres[idx], iluminacion: ilum, icono: iconos[idx] };
+}
+
+function vientoRelativo(vientoDir, vientoVel, orientacion) {
+  if (orientacion == null || vientoDir == null || vientoVel == null) return null;
+  if (vientoVel < 8) return { tipo: "Glassy", clase: "bueno" };
+  const diff = Math.abs(((vientoDir - orientacion + 540) % 360) - 180);
+  if (diff >= 135) return { tipo: "Offshore", clase: "bueno" };
+  if (diff >= 105) return { tipo: "Cross-off", clase: "bueno" };
+  if (diff >= 65) return { tipo: "Cross", clase: "medio" };
+  return { tipo: "Onshore", clase: "malo" };
+}
+
+function potenciaOla(h, t) {
+  if (h == null || t == null) return null;
+  const kw = Math.round(0.49 * h * h * t);
+  const tag = kw < 5 ? "Muy suave" : kw < 15 ? "Suave" : kw < 40 ? "Media" : kw < 90 ? "Potente" : "Muy potente";
+  return { kw, tag };
+}
+
+function estadoMareaActual(est, ahoraMs = Date.now()) {
+  const ext = est?.extremos;
+  if (!ext?.length) return null;
+  for (let i = 0; i < ext.length - 1; i++) {
+    const a = ext[i], b = ext[i + 1];
+    const ta = new Date(a.t).getTime(), tb = new Date(b.t).getTime();
+    if (ahoraMs >= ta && ahoraMs <= tb) {
+      const f = (ahoraMs - ta) / (tb - ta);
+      const h = a.h + (b.h - a.h) * (1 - Math.cos(Math.PI * f)) / 2;
+      const lo = Math.min(a.h, b.h), hi = Math.max(a.h, b.h);
+      const frac = hi > lo ? (h - lo) / (hi - lo) : 0.5;
+      const sube = b.tipo === "pleamar";
+      const fase = frac < 0.25 ? "Baja" : frac >= 0.75 ? "Alta" : (sube ? "Media subiendo" : "Media bajando");
+      return { fase, sube, frac, siguiente: b };
+    }
+  }
+  return null;
+}
+
+function encajeMarea(faseStr, mareaOptima) {
+  if (!faseStr) return null;
+  if (!mareaOptima || mareaOptima === "todas") return { texto: "Cualquier marea", clase: "bueno" };
+  const tokens = mareaOptima.toLowerCase().split("/");
+  const fLow = faseStr.toLowerCase();
+  if (fLow.startsWith(tokens[0])) return { texto: "Óptima ahora", clase: "bueno" };
+  if (tokens[1] && fLow.startsWith(tokens[1])) return { texto: "Buena ahora", clase: "bueno" };
+  return { texto: `Mejor ${mareaOptima}`, clase: "medio" };
+}
+
+function tendenciaPresion(delta) {
+  if (delta == null) return "";
+  if (delta >= 1.5) return "Subiendo ↑";
+  if (delta <= -1.5) return "Bajando ↓";
+  return "Estable →";
+}
+
+function peligroPedrero(a) {
+  const per = a.swellPer ?? a.olaPer;
+  return (a.ola != null && a.ola >= 2.5) || (a.ola != null && a.ola >= 1.8 && per != null && per >= 12);
+}
+
 // ---------- tema y favoritos ----------
-const temaActual = () => (document.documentElement.dataset.theme === "light" ? "light" : "dark");
+const temaActual = () => (ES_BROWSER && document.documentElement.dataset.theme === "light" ? "light" : "dark");
 function aplicarTema(tema) {
+  if (!ES_BROWSER) return;
   if (tema === "light") document.documentElement.dataset.theme = "light";
   else delete document.documentElement.dataset.theme;
   guardar("costa:tema", tema);
@@ -332,7 +421,7 @@ async function cargar(manual = false) {
   } catch (e) {
     if (!estado) estado = leerJson("costa:ultimo", null);
     if (!estado) {
-      vista.innerHTML = '<p class="vacio">No se han podido cargar los datos. Comprueba la conexión y vuelve a intentarlo.</p>';
+      if (vista) vista.innerHTML = '<p class="vacio">No se han podido cargar los datos. Comprueba la conexión y vuelve a intentarlo.</p>';
       return;
     }
   } finally {
@@ -369,6 +458,18 @@ function cabecera(titulo, extra = "", sub = "", accionDer = "") {
     <span class="hora">Actualizado ${hace(estado.actualizado)} · IHM, AEMET y Open-Meteo</span>
   </header>`;
 }
+function bloqueModos() {
+  const ops = [["bano", "Baño"], ["surf", "Surf"], ["pesca", "Pesca"]];
+  return `<nav class="segmento modo-seg" aria-label="Modo de lectura">${ops.map(([id, nom]) =>
+    `<button type="button" data-modo="${id}" aria-pressed="${id === modo}">${nom}</button>`).join("")}</nav>`;
+}
+function enlazarModos() {
+  vista.querySelectorAll("[data-modo]").forEach((b) => b.addEventListener("click", () => {
+    modo = b.dataset.modo;
+    guardar("costa:modo", modo);
+    pintar();
+  }));
+}
 function avisosLugar(l) {
   if (Array.isArray(l.avisoIds) && Array.isArray(estado.avisos)) {
     const mapaAv = new Map(estado.avisos.map((a) => [a.id, a]));
@@ -382,13 +483,18 @@ function bloqueAvisos(avisos, max = 2, detalle = false) {
     <span>${esc(a.zonaNombre)}, ${a.ahora ? "hasta " + fmtFecha(a.fin) : fmtFecha(a.inicio) + " → " + fmtFecha(a.fin)}.${detalle && a.texto ? " " + esc(a.texto) : ""}</span></div></section>`).join("");
 }
 const estacion = (id) => estado.mareas?.[id];
-function ahoraMar(l) {
-  const im = indiceAhora(l.mar);
-  const it = indiceAhora(l.tiempo);
+function ahoraMar(l, ahoraMs = Date.now()) {
+  const im = indiceAhora(l.mar, ahoraMs);
+  const it = indiceAhora(l.tiempo, ahoraMs);
   return {
     ola: valSerie(l.mar?.wave_height, im),
     olaDir: valSerie(l.mar?.wave_direction, im),
     olaPer: valSerie(l.mar?.wave_period, im),
+    swell: valSerie(l.mar?.swell_wave_height, im),
+    swellDir: valSerie(l.mar?.swell_wave_direction, im),
+    swellPer: valSerie(l.mar?.swell_wave_peak_period, im) ?? valSerie(l.mar?.swell_wave_period, im),
+    windWave: valSerie(l.mar?.wind_wave_height, im),
+    windWavePer: valSerie(l.mar?.wind_wave_period, im),
     agua: valSerie(l.mar?.sea_surface_temperature, im),
     aire: valSerie(l.tiempo?.temperature_2m, it),
     sens: valSerie(l.tiempo?.apparent_temperature, it),
@@ -397,6 +503,9 @@ function ahoraMar(l) {
     racha: valSerie(l.tiempo?.wind_gusts_10m, it),
     cielo: valSerie(l.tiempo?.weather_code, it),
     uv: valSerie(l.tiempo?.uv_index, it),
+    presion: valSerie(l.tiempo?.pressure_msl, it),
+    presionCambio: l.tiempo?.presionCambio3h,
+    nubes: valSerie(l.tiempo?.cloud_cover, it),
   };
 }
 function pie() {
@@ -410,15 +519,33 @@ function tarjetaLugar(l) {
   const nom = l.nombre.replace(/^(Playa de |Puerto de )/, "");
   const cams = l.webcams || [];
   const fav = esFav(l.id);
-  const aguaTxt = a.agua != null ? `${num(a.agua, 0)}\u00A0°C` : "";
-  const vientoTxt = a.viento != null ? `${rumbo(a.vientoDir)} ${num(a.viento, 0)}\u00A0km/h` : "";
-  const partes = [l.municipio, aguaTxt, vientoTxt].filter(Boolean);
+  const est = estacion(l.marea);
+
+  let badges = "";
+  let partes = [l.municipio];
+  if (modo === "surf") {
+    const vr = vientoRelativo(a.vientoDir, a.viento, l.orientacion);
+    if (vr) badges += `<span class="etq-modo ${vr.clase}">${vr.tipo}</span>`;
+    if (a.swellPer != null || a.olaPer != null) partes.push(`${num(a.swellPer ?? a.olaPer, 0)}\u00A0s`);
+    if (a.swellDir != null || a.olaDir != null) partes.push(`mar ${rumbo(a.swellDir ?? a.olaDir)}`);
+    if (a.viento != null) partes.push(`viento ${rumbo(a.vientoDir)} ${num(a.viento, 0)}`);
+  } else if (modo === "pesca") {
+    const coef = coeficienteMarea(est);
+    if (coef) badges += `<span class="etq-modo neutro">Coef.\u00A0${coef.coef}</span>`;
+    if (peligroPedrero(a)) badges += `<span class="etq-modo malo">⚠ Pedrero</span>`;
+    if (a.olaPer != null) partes.push(`${num(a.olaPer, 0)}\u00A0s`);
+    if (a.presion != null) partes.push(`${num(a.presion, 0)}\u00A0hPa ${tendenciaPresion(a.presionCambio)}`.trim());
+  } else {
+    if (a.agua != null) partes.push(`${num(a.agua, 0)}\u00A0°C`);
+    if (a.viento != null) partes.push(`${rumbo(a.vientoDir)} ${num(a.viento, 0)}\u00A0km/h`);
+  }
+
   return `<div class="lugar-fila">
     <a class="lugar-main" href="#/lugar/${esc(l.id)}">
       <div class="ola n${nivelOla(a.ola)}"><strong>${num(a.ola)}</strong><span>m</span></div>
       <div class="lugar-cuerpo">
-        <div class="lugar-tit"><strong class="nom">${esc(nom)}</strong><span class="etq-tipo">${l.tipo === "puerto" ? "Puerto" : "Playa"}</span></div>
-        <div class="lugar-sub">${partes.map((p) => `<span>${esc(p)}</span>`).join('<span class="sep">·</span>')}</div>
+        <div class="lugar-tit"><strong class="nom">${esc(nom)}</strong><span class="etq-tipo">${l.tipo === "puerto" ? "Puerto" : "Playa"}</span>${badges}</div>
+        <div class="lugar-sub">${partes.filter(Boolean).map((p) => `<span>${esc(p)}</span>`).join('<span class="sep">·</span>')}</div>
       </div>
     </a>
     <div class="lugar-acciones">
@@ -436,14 +563,16 @@ function vistaInicio() {
   const est = estacion(estacionInicio);
   const avisos = (estado.avisos || []).filter((a) => a.zonas.includes(zona));
   const rm = est ? resumenMarea(est) : null;
+  const coef = est ? coeficienteMarea(est) : null;
   const favoritos = favs.map((id) => estado.lugares.find((l) => l.id === id)).filter(Boolean);
   let html = cabecera("Costa de Asturias") + bloqueAvisos(avisos) +
-    `<nav class="segmento" aria-label="Zona de costa">${estado.zonas.map((z) => `<button type="button" data-zona="${z.id}" aria-pressed="${z.id === zona}">${esc(z.nombre)}</button>`).join("")}</nav>`;
+    `<nav class="segmento" aria-label="Zona de costa">${estado.zonas.map((z) => `<button type="button" data-zona="${z.id}" aria-pressed="${z.id === zona}">${esc(z.nombre)}</button>`).join("")}</nav>` +
+    bloqueModos();
   if (favoritos.length) {
     html += `<section class="seccion"><h2>Tus favoritos</h2>${favoritos.map(tarjetaLugar).join("")}</section>`;
   }
   if (est) {
-    html += `<section class="tarjeta"><div class="cab"><h2>Marea en ${esc(est.nombre)}</h2><small>${esc(nombreDia(new Date()))}, ${new Date().toLocaleDateString("es-ES", { day: "numeric", month: "short", timeZone: "Europe/Madrid" })}</small></div>
+    html += `<section class="tarjeta"><div class="cab"><h2>Marea en ${esc(est.nombre)}</h2><small>${coef ? `Coef. ${coef.coef} (${coef.tag}) · ` : ""}${esc(nombreDia(new Date()))}, ${new Date().toLocaleDateString("es-ES", { day: "numeric", month: "short", timeZone: "Europe/Madrid" })}</small></div>
       <div class="marea-grande"><strong>${esc(rm.titulo)}</strong><span>${esc(rm.detalle)}</span></div>
       ${graficoMarea(est)}${extremosHoy(est)}
       ${ids.length > 1 ? `<div class="chips" role="group" aria-label="Puerto de referencia">${ids.map((id) => `<button type="button" data-est="${id}" aria-pressed="${id === estacionInicio}">${esc(estacion(id)?.nombre || id)}</button>`).join("")}</div>` : ""}
@@ -454,7 +583,50 @@ function vistaInicio() {
   vista.querySelectorAll("[data-zona]").forEach((b) => b.addEventListener("click", () => { zona = b.dataset.zona; guardar("costa:zona", zona); estacionInicio = null; pintar(); }));
   vista.querySelectorAll("[data-est]").forEach((b) => b.addEventListener("click", () => { estacionInicio = b.dataset.est; pintar(); }));
   vista.querySelectorAll("[data-fav]").forEach((b) => b.addEventListener("click", () => toggleFav(b.dataset.fav)));
+  enlazarModos();
   enlazarGraficos();
+}
+
+function panelSurf(l, a, est) {
+  const vr = vientoRelativo(a.vientoDir, a.viento, l.orientacion);
+  const per = a.swellPer ?? a.olaPer;
+  const pot = potenciaOla(a.swell ?? a.ola, per);
+  const fase = estadoMareaActual(est);
+  const enc = encajeMarea(fase?.fase, l.mareaOptima);
+  const orientTxt = l.orientacion != null ? `orient. ${rumbo(l.orientacion)} (${l.orientacion}°)` : "";
+  return `<section class="tarjeta lisa"><div class="cab"><h2>Condiciones de surf</h2>${l.fondo ? `<small>Fondo: ${esc(l.fondo)}</small>` : ""}</div>
+    <div class="modo-grid">
+      <div><span>Viento en la playa</span><strong>${vr ? `${esc(vr.tipo)}` : "–"}</strong><small>${a.viento != null ? `${rumbo(a.vientoDir)} ${num(a.viento, 0)}\u00A0km/h` : ""}${orientTxt ? ` · ${orientTxt}` : ""}</small></div>
+      <div><span>Mar de fondo (swell)</span><strong>${a.swell != null ? `${num(a.swell)}\u00A0m` : `${num(a.ola)}\u00A0m`}</strong><small>${per != null ? `pico ${num(per, 0)}\u00A0s` : ""} ${rumbo(a.swellDir ?? a.olaDir)}</small></div>
+      <div><span>Mar de viento</span><strong>${a.windWave != null ? `${num(a.windWave)}\u00A0m` : "–"}</strong><small>${a.windWavePer != null ? `periodo ${num(a.windWavePer, 0)}\u00A0s` : "oleaje local"}</small></div>
+      <div><span>Energía y marea</span><strong>${pot ? `${pot.kw}\u00A0kW/m` : "–"}</strong><small>${pot ? pot.tag : ""}${enc ? ` · ${enc.texto}` : ""}</small></div>
+    </div></section>`;
+}
+
+function panelPesca(l, a, est) {
+  const coef = coeficienteMarea(est);
+  const fase = estadoMareaActual(est);
+  const luna = faseLunar();
+  const solHoy = estado.sol?.[l.zona]?.[0];
+  const tend = tendenciaPresion(a.presionCambio);
+  const repunte = fase?.siguiente
+    ? `${fase.siguiente.tipo === "pleamar" ? "Pleamar" : "Bajamar"} ${hhmm(new Date(fase.siguiente.t))}`
+    : "–";
+  const solTxt = solHoy?.amanecer && solHoy?.atardecer
+    ? `${hhmm(new Date(solHoy.amanecer))} / ${hhmm(new Date(solHoy.atardecer))}`
+    : "–";
+  const nubTxt = a.nubes != null ? ` · nubes ${num(a.nubes, 0)}%` : "";
+  const alerta = peligroPedrero(a)
+    ? `<div class="alerta-pedrero">${ICO.alerta}<span><strong>Precaución en pedreros y rompientes:</strong> mar de fondo con periodo largo (${num(a.swellPer ?? a.olaPer, 0)}\u00A0s) y olas de ${num(a.ola)}\u00A0m pueden traer golpes de mar inesperados.</span></div>`
+    : "";
+  return `<section class="tarjeta lisa"><div class="cab"><h2>Condiciones de pesca</h2>${coef ? `<small>Coeficiente ${coef.coef} · ${coef.tag}</small>` : ""}</div>
+    ${alerta}
+    <div class="modo-grid">
+      <div><span>Marea y repunte</span><strong>${coef ? `Coef. ${coef.coef}` : "–"}</strong><small>${fase ? `${fase.fase} · próx. ${repunte}` : repunte}</small></div>
+      <div><span>Presión atmosférica</span><strong>${a.presion != null ? `${num(a.presion, 0)}\u00A0hPa` : "–"}</strong><small>${tend || "sin tendencia 3 h"}</small></div>
+      <div><span>Orto / Ocaso</span><strong>${solTxt}</strong><small>luz solar hoy</small></div>
+      <div><span>Fase lunar</span><strong>${luna.icono} ${esc(luna.nombre)}</strong><small>${luna.iluminacion}% iluminada${nubTxt}</small></div>
+    </div></section>`;
 }
 
 function resumenTiempo3Dias(t) {
@@ -494,7 +666,7 @@ function vistaLugar(id) {
   const l = estado.lugares.find((x) => x.id === id);
   if (!l) { location.hash = "#/"; return; }
   const a = ahoraMar(l), est = estacion(l.marea), zonaNom = estado.zonas.find((z) => z.id === l.zona)?.nombre || "";
-  const nv = nivelOla(a.ola), fav = esFav(l.id);
+  const nv = nivelOla(a.ola), fav = esFav(l.id), coef = est ? coeficienteMarea(est) : null;
   const btnFav = `<button type="button" class="btn-ico btn-fav" data-fav="${esc(l.id)}" aria-pressed="${fav}" aria-label="${fav ? "Quitar de favoritos" : "Añadir a favoritos"}" title="Favorito">${ICO.estrella}</button>`;
   let html = cabecera(l.nombre, `<a class="atras" href="#/">${ICO.atras}Costa ${esc(zonaNom.toLowerCase())}</a>`,
     `${esc(l.municipio)} · marea de referencia: ${esc(est?.nombre || "—")}`, btnFav);
@@ -507,9 +679,12 @@ function vistaLugar(id) {
     <div><span>Cielo</span><strong class="txt">${esc(CIELO[a.cielo] || "–")}</strong></div>
     <div><span>Índice UV</span><strong>${num(a.uv, 0)}</strong><span>${uvTexto(a.uv)}</span></div>
   </section>`;
+  html += bloqueModos();
+  if (modo === "surf") html += panelSurf(l, a, est);
+  else if (modo === "pesca") html += panelPesca(l, a, est);
   if (est) {
     const rm = resumenMarea(est);
-    html += `<section class="tarjeta"><div class="cab"><h2>Marea hoy</h2><small>${esc(rm.titulo)}</small></div>
+    html += `<section class="tarjeta"><div class="cab"><h2>Marea hoy</h2><small>${coef ? `Coef. ${coef.coef} · ` : ""}${esc(rm.titulo)}</small></div>
       ${graficoMarea(est)}${extremosHoy(est)}<span class="nota">${esc(rm.detalle)}. Horas y alturas oficiales del Instituto Hidrográfico en ${esc(est.nombre)}; la curva entre ellas es aproximada.</span></section>`;
   }
   if (l.mar) {
@@ -542,6 +717,7 @@ function vistaLugar(id) {
   html += pie();
   vista.innerHTML = html;
   vista.querySelectorAll("[data-fav]").forEach((b) => b.addEventListener("click", () => toggleFav(b.dataset.fav)));
+  enlazarModos();
   enlazarGraficos();
 }
 
@@ -553,7 +729,8 @@ function vistaMareas() {
     `<button type="button" data-est="${e.id}" aria-pressed="${e.id === estacionMareas}">${esc(e.nombre)}</button>`).join("")}</div>`;
   if (est) {
     const rm = resumenMarea(est);
-    html += `<section class="tarjeta"><div class="cab"><h2>${esc(est.nombre)} · hoy</h2></div>
+    const coefHoy = coeficienteMarea(est);
+    html += `<section class="tarjeta"><div class="cab"><h2>${esc(est.nombre)} · hoy</h2>${coefHoy ? `<small>Coef. ${coefHoy.coef} · ${coefHoy.tag}</small>` : ""}</div>
       <div class="marea-grande"><strong>${esc(rm.titulo)}</strong><span>${esc(rm.detalle)}</span></div>${graficoMarea(est)}</section>`;
     const porDia = {};
     for (const e of est.extremos) {
@@ -563,9 +740,12 @@ function vistaMareas() {
     }
     html += `<section class="tarjeta lisa"><div class="cab"><h2>Próximos 7 días</h2><small>hora de España</small></div>
       <div class="tabla tabla-mareas"><div class="fila"><span></span><span class="p">Pleamares</span><span>Bajamares</span></div>
-      ${Object.values(porDia).slice(0, 7).map((d) => `<div class="fila"><strong>${esc(nombreDia(d.fecha, true))} ${d.fecha.toLocaleDateString("es-ES", { day: "numeric", timeZone: "Europe/Madrid" })}</strong>
+      ${Object.values(porDia).slice(0, 7).map((d) => {
+        const cDia = coeficienteMarea(est, d.fecha);
+        return `<div class="fila"><strong>${esc(nombreDia(d.fecha, true))} ${d.fecha.toLocaleDateString("es-ES", { day: "numeric", timeZone: "Europe/Madrid" })}${cDia ? `<br><small style="color:var(--suave);font-weight:500">Coef. ${cDia.coef}</small>` : ""}</strong>
         <span class="p">${d.p.map((e) => `${hhmm(new Date(e.t))} <small>${num(e.h, 1)}\u00A0m</small>`).join("<br>")}</span>
-        <span>${d.b.map((e) => `${hhmm(new Date(e.t))} <small>${num(e.h, 1)}\u00A0m</small>`).join("<br>")}</span></div>`).join("")}</div></section>`;
+        <span>${d.b.map((e) => `${hhmm(new Date(e.t))} <small>${num(e.h, 1)}\u00A0m</small>`).join("<br>")}</span></div>`;
+      }).join("")}</div></section>`;
   }
   html += pie();
   vista.innerHTML = html;
@@ -700,11 +880,11 @@ function vistaCamaras() {
 
 // ---------- navegación ----------
 function pintar() {
-  if (!estado) return;
+  if (!estado || !vista) return;
   const [seccion, arg] = location.hash.replace(/^#\/?/, "").split("/");
   const tab = { "": "costa", lugar: "costa", mareas: "mareas", mapa: "mapa", camaras: "camaras" }[seccion] || "costa";
   document.querySelectorAll(".pestanas a").forEach((a) => { if (a.dataset.tab === tab) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current"); });
-  appEl.classList.toggle("app-ancho", seccion === "mapa" || seccion === "camaras");
+  appEl?.classList.toggle("app-ancho", seccion === "mapa" || seccion === "camaras");
   if (seccion !== "mapa" && mapa) { mapa.remove(); mapa = null; capaBase = null; capaRef = null; }
   if (seccion === "lugar") vistaLugar(arg);
   else if (seccion === "mareas") vistaMareas();
@@ -715,35 +895,53 @@ function pintar() {
   document.getElementById("btn-tema")?.addEventListener("click", () => aplicarTema(temaActual() === "light" ? "dark" : "light"));
 }
 
-addEventListener("hashchange", () => { pintar(); scrollTo(0, 0); });
-document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - ultimoFetchMs > THROTTLE_VIS_MS) cargar(); });
-setInterval(() => { if (!document.hidden && !location.hash.startsWith("#/mapa")) cargar(); }, REFRESCO_MS);
+if (ES_BROWSER) {
+  addEventListener("hashchange", () => { pintar(); scrollTo(0, 0); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && Date.now() - ultimoFetchMs > THROTTLE_VIS_MS) cargar(); });
+  setInterval(() => { if (!document.hidden && !location.hash.startsWith("#/mapa")) cargar(); }, REFRESCO_MS);
 
-// Arranque instantáneo desde caché local si existe
-estado = leerJson("costa:ultimo", null);
-if (estado) pintar();
-cargar();
+  // Arranque instantáneo desde caché local si existe
+  estado = leerJson("costa:ultimo", null);
+  if (estado) pintar();
+  cargar();
 
-// ---------- instalación ----------
-if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
-(function avisoInstalar() {
-  const caja = document.getElementById("instalar"), CLAVE = "costa:instalar-cerrado";
-  const instalada = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
-  if (instalada || leer(CLAVE)) return;
-  const ua = navigator.userAgent;
-  const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
-  const interno = /FBAN|FBAV|Instagram|Line\/|; wv\)|WhatsApp/i.test(ua);
-  let peticion = null;
-  const mostrar = (m) => { caja.classList.remove("modo-android", "modo-ios", "modo-interno"); caja.classList.add(`modo-${m}`); caja.hidden = false; };
-  const ocultar = (rec) => { caja.hidden = true; if (rec) guardar(CLAVE, "1"); };
-  caja.querySelector(".cerrar-instalar").addEventListener("click", () => ocultar(true));
-  caja.querySelector(".si").addEventListener("click", async () => {
-    if (!peticion) return;
-    peticion.prompt();
-    const { outcome } = await peticion.userChoice;
-    peticion = null; ocultar(outcome === "accepted");
-  });
-  addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); peticion = e; if (!leer(CLAVE)) mostrar("android"); });
-  addEventListener("appinstalled", () => ocultar(true));
-  setTimeout(() => { if (!caja.hidden || leer(CLAVE)) return; if (interno) mostrar("interno"); else if (ios) mostrar("ios"); }, 1500);
-})();
+  // ---------- instalación ----------
+  if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+  (function avisoInstalar() {
+    const caja = document.getElementById("instalar"), CLAVE = "costa:instalar-cerrado";
+    if (!caja) return;
+    const instalada = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+    if (instalada || leer(CLAVE)) return;
+    const ua = navigator.userAgent;
+    const ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+    const interno = /FBAN|FBAV|Instagram|Line\/|; wv\)|WhatsApp/i.test(ua);
+    let peticion = null;
+    const mostrar = (m) => { caja.classList.remove("modo-android", "modo-ios", "modo-interno"); caja.classList.add(`modo-${m}`); caja.hidden = false; };
+    const ocultar = (rec) => { caja.hidden = true; if (rec) guardar(CLAVE, "1"); };
+    caja.querySelector(".cerrar-instalar").addEventListener("click", () => ocultar(true));
+    caja.querySelector(".si").addEventListener("click", async () => {
+      if (!peticion) return;
+      peticion.prompt();
+      const { outcome } = await peticion.userChoice;
+      peticion = null; ocultar(outcome === "accepted");
+    });
+    addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); peticion = e; if (!leer(CLAVE)) mostrar("android"); });
+    addEventListener("appinstalled", () => ocultar(true));
+    setTimeout(() => { if (!caja.hidden || leer(CLAVE)) return; if (interno) mostrar("interno"); else if (ios) mostrar("ios"); }, 1500);
+  })();
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = {
+    coeficienteMarea,
+    faseLunar,
+    vientoRelativo,
+    potenciaOla,
+    indiceAhora,
+    valSerie,
+    estadoMareaActual,
+    tendenciaPresion,
+    peligroPedrero,
+    avisosLugar,
+  };
+}

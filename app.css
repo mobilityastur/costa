@@ -217,6 +217,21 @@ h2 { margin: 0; font: 600 20px/1.2 var(--estrecha); letter-spacing: .04em; text-
 .chips button[aria-pressed="true"] { background: var(--agua-fondo); border-color: var(--agua); color: var(--agua-txt); font-weight: 600; }
 .nota { font-size: 12px; color: var(--suave); }
 
+/* modos Baño / Surf / Pesca */
+.modo-seg { margin: 10px 20px 0; }
+.etq-modo { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 1px 7px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
+.etq-modo.bueno { background: var(--agua-fondo); color: var(--agua-txt); }
+.etq-modo.medio { background: var(--ambar-fondo); color: var(--ambar-txt); }
+.etq-modo.malo { background: var(--coral-fondo); color: var(--coral-txt); }
+.etq-modo.neutro { background: var(--hundido); color: var(--claro); border: 1px solid var(--borde); }
+.modo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.modo-grid > div { padding: 10px 12px; border-radius: 12px; background: var(--hundido); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.modo-grid span { font-size: 12px; color: var(--suave); }
+.modo-grid strong { font-size: 16px; color: var(--blanco); }
+.modo-grid small { font-size: 12px; color: var(--claro); }
+.alerta-pedrero { padding: 11px 13px; border-radius: 12px; background: var(--rojo-bg); border: 1px solid var(--rojo-borde); color: var(--rojo-tit); font-size: 13px; display: flex; gap: 8px; align-items: flex-start; }
+.alerta-pedrero svg { color: var(--rojo-ico); width: 18px; height: 18px; margin-top: 2px; }
+
 /* lista de lugares */
 .seccion { padding: 20px 20px 0; display: flex; flex-direction: column; gap: 10px; }
 .lugar-fila { display: flex; align-items: stretch; border-radius: 14px; background: var(--tarjeta); border: 1px solid var(--borde); overflow: hidden; }

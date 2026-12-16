@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 
 RAIZ = Path(__file__).resolve().parent.parent
 MADRID = ZoneInfo("Europe/Madrid")
-UA = "mobilityastur-costa/1.1 (+https://github.com/mobilityastur/costa)"
+UA = "mobilityastur-costa/1.2 (+https://github.com/mobilityastur/costa)"
 URL_IHM = "https://ideihm.covam.es/api-ihm/getmarea?request=gettide&id={id}&format=json&month={mes}"
 URL_MARINA = "https://marine-api.open-meteo.com/v1/marine"
 URL_TIEMPO = "https://api.open-meteo.com/v1/forecast"
@@ -46,6 +46,10 @@ VARS_MAR = [
     "swell_wave_height",
     "swell_wave_direction",
     "swell_wave_period",
+    "swell_wave_peak_period",
+    "wind_wave_height",
+    "wind_wave_direction",
+    "wind_wave_period",
     "sea_surface_temperature",
 ]
 VARS_TIEMPO = [
@@ -57,6 +61,8 @@ VARS_TIEMPO = [
     "weather_code",
     "uv_index",
     "precipitation_probability",
+    "pressure_msl",
+    "cloud_cover",
 ]
 NIVELES = {"amarillo": 1, "naranja": 2, "rojo": 3}
 
@@ -160,7 +166,10 @@ def leer_mareas(estaciones, ahora=None):
                         "tipo": "pleamar" if m["tipo"].lower().startswith("plea") else "bajamar",
                     })
         extremos.sort(key=lambda e: e["t"])
-        salida[est["id"]] = {"id": est["id"], "nombre": est["nombre"], "extremos": extremos}
+        item = {"id": est["id"], "nombre": est["nombre"], "extremos": extremos}
+        if est.get("amp100") is not None:
+            item["amp100"] = est["amp100"]
+        salida[est["id"]] = item
         time.sleep(0.2)
     return salida
 
@@ -187,12 +196,40 @@ def open_meteo(url, lugares, variables, extra=None):
 def series(res, variables, ahora=None):
     """Recorta cada serie a las próximas HORAS horas empezando en la hora actual."""
     ahora = ahora or datetime.now(timezone.utc)
-    tiempos = [datetime.fromisoformat(t).replace(tzinfo=timezone.utc) for t in res["hourly"]["time"]]
+    hourly = res.get("hourly") or {}
+    tiempos = [datetime.fromisoformat(t).replace(tzinfo=timezone.utc) for t in hourly.get("time", [])]
+    if not tiempos:
+        return {"t0": iso(ahora), "paso": PASO_GRAFICO}
     inicio = ahora.replace(minute=0, second=0, microsecond=0)
     i0 = next((i for i, t in enumerate(tiempos) if t >= inicio), 0)
     sal = {"t0": iso(tiempos[i0]), "paso": PASO_GRAFICO}
     for v in variables:
-        sal[v] = [redondear(x, 1) for x in res["hourly"].get(v, [])[i0:i0 + HORAS:PASO_GRAFICO]]
+        vals = hourly.get(v, [])
+        if v == "sea_surface_temperature":
+            sst = next((x for x in vals[i0:i0 + 12] if x is not None), None)
+            sal[v] = [redondear(sst, 1)] if sst is not None else []
+        else:
+            sal[v] = [redondear(x, 1) for x in vals[i0:i0 + HORAS:PASO_GRAFICO]]
+
+    if "pressure_msl" in variables:
+        pres = hourly.get("pressure_msl", [])
+        if i0 >= 3 and i0 < len(pres) and pres[i0] is not None and pres[i0 - 3] is not None:
+            sal["presionCambio3h"] = round(pres[i0] - pres[i0 - 3], 1)
+
+    daily = res.get("daily") or {}
+    d_tiempos = daily.get("time") or []
+    d_sr = daily.get("sunrise") or []
+    d_ss = daily.get("sunset") or []
+    if d_tiempos and d_sr and d_ss:
+        hoy_mad = ahora.astimezone(MADRID).date().isoformat()
+        sol = []
+        for dia, sr, ss in zip(d_tiempos, d_sr, d_ss):
+            if dia >= hoy_mad:
+                sol.append({"dia": dia, "amanecer": iso(fecha(sr)), "atardecer": iso(fecha(ss))})
+            if len(sol) >= 3:
+                break
+        if sol:
+            sal["_sol"] = sol
     return sal
 
 
@@ -211,7 +248,7 @@ def open_meteo_agrupado(url, lugares, variables, extra=None, paso_deg=0.04, ahor
         mapa_rep.append(buckets[clave])
     crudos = open_meteo(url, reps, variables, extra=extra)
     elaborados = [series(r, variables, ahora=ahora) for r in crudos]
-    return [elaborados[idx] for idx in mapa_rep]
+    return [dict(elaborados[idx]) for idx in mapa_rep]
 
 
 # ---------- AEMET ----------
@@ -395,12 +432,12 @@ def combinar_nombres_zona(nombres):
     return " y ".join(limpios)
 
 
-def fusionar_banner(sal_lugares):
-    """Agrupa avisos idénticos entre zonas limítrofes para el banner y devuelve mapa clave->id."""
+def fusionar_banner(pares_lugar_avisos):
+    """Agrupa avisos idénticos entre zonas limítrofes para el banner."""
     grupos = {}
     orden = []
-    for l in sal_lugares:
-        for a in l["avisos"]:
+    for l, lista_av in pares_lugar_avisos:
+        for a in lista_av:
             aid = id_aviso(a)
             if aid not in grupos:
                 grupos[aid] = {
@@ -514,7 +551,14 @@ def construir_estado(conf, previo=None, clave="", ahora=None):
         tareas["tiempo"] = pool.submit(
             ejecutar_fuente,
             "tiempo",
-            lambda: open_meteo_agrupado(URL_TIEMPO, lugares, VARS_TIEMPO, paso_deg=0.03, ahora=ahora),
+            lambda: open_meteo_agrupado(
+                URL_TIEMPO,
+                lugares,
+                VARS_TIEMPO,
+                {"past_days": 1, "forecast_days": 4, "daily": "sunrise,sunset"},
+                paso_deg=0.03,
+                ahora=ahora,
+            ),
         )
         if clave:
             tareas["avisos"] = pool.submit(ejecutar_fuente, "avisos", lambda: leer_avisos(clave, ahora=ahora))
@@ -563,19 +607,37 @@ def construir_estado(conf, previo=None, clave="", ahora=None):
             fuentes[n] = {"ok": False, "hora": None, "error": "Falta el secreto AEMET_API_KEY"}
             cache[n] = cache_prev.get(n)
 
-    mareas = cache.get("mareas") or {}
+    mareas_raw = cache.get("mareas") or {}
+    mareas = {}
+    for est in estaciones:
+        eid = est["id"]
+        if eid in mareas_raw:
+            item = dict(mareas_raw[eid])
+            if est.get("amp100") is not None:
+                item["amp100"] = est["amp100"]
+            mareas[eid] = item
+
     mar = cache.get("mar") or [None] * len(lugares)
     tiempo = cache.get("tiempo") or [None] * len(lugares)
     avisos = cache.get("avisos") or []
     playas = cache.get("playas") or {}
 
+    sol_candidatos = {}
+    pares_banner = []
     sal_lugares = []
     for i, l in enumerate(lugares):
         ref = l.get("marea") or min(estaciones, key=lambda e: distancia(l["lat"], l["lon"], e["lat"], e["lon"]))["id"]
         m = mar[i] if i < len(mar) else None
-        t = tiempo[i] if i < len(tiempo) else None
+        t_raw = tiempo[i] if i < len(tiempo) else None
+        t = None
+        if t_raw:
+            t = dict(t_raw)
+            s_dias = t.pop("_sol", None)
+            if s_dias:
+                sol_candidatos.setdefault(l["zona"], []).append(s_dias)
         av = avisos_para_lugar(l["lat"], l["lon"], avisos)
-        sal_lugares.append({
+        pares_banner.append((l, av))
+        item = {
             **{k: l[k] for k in ("id", "nombre", "tipo", "municipio", "zona", "lat", "lon")},
             "marea": ref,
             "webcams": l.get("webcams") or [],
@@ -583,16 +645,21 @@ def construir_estado(conf, previo=None, clave="", ahora=None):
             "tiempo": t,
             "aemet": playas.get(l.get("aemet")) if l.get("aemet") else None,
             "tieneAemet": bool(l.get("aemet")),
-            "avisos": av,
             "avisoIds": [id_aviso(a) for a in av],
-        })
+        }
+        for opt in ("orientacion", "mareaOptima", "fondo"):
+            if opt in l:
+                item[opt] = l[opt]
+        sal_lugares.append(item)
 
-    banner = fusionar_banner(sal_lugares)
+    sol = {z: lista[len(lista) // 2] for z, lista in sol_candidatos.items() if lista}
+    banner = fusionar_banner(pares_banner)
     estado = {
         "actualizado": iso(ahora),
         "fuentes": fuentes,
         "zonas": conf["zonas"],
         "mareas": mareas,
+        "sol": sol,
         "avisos": banner,
         "lugares": sal_lugares,
     }
