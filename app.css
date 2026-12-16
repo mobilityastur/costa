@@ -232,6 +232,28 @@ h2 { margin: 0; font: 600 20px/1.2 var(--estrecha); letter-spacing: .04em; text-
 .alerta-pedrero { padding: 11px 13px; border-radius: 12px; background: var(--rojo-bg); border: 1px solid var(--rojo-borde); color: var(--rojo-tit); font-size: 13px; display: flex; gap: 8px; align-items: flex-start; }
 .alerta-pedrero svg { color: var(--rojo-ico); width: 18px; height: 18px; margin-top: 2px; }
 
+/* avisos de accesos (Carretera), banderas estacionales y bloque seguridad */
+.aviso.acceso { background: var(--tarjeta); border-color: var(--borde-btn); }
+.aviso.acceso svg { color: var(--ambar); }
+.aviso.acceso strong { color: var(--blanco); font-size: 15px; }
+.aviso.acceso span { color: var(--suave); font-size: 13px; }
+.aviso.acceso.grave svg { color: var(--coral); }
+.aviso-link { display: inline-block; margin-top: 4px; font-size: 13px; font-weight: 600; text-decoration: none; }
+
+.bandera { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
+.bandera.verde { background: #153625; color: #6EE3A5; }
+.bandera.amarilla { background: var(--ambar-fondo); color: var(--ambar-txt); }
+.bandera.roja { background: var(--coral-fondo); color: var(--coral-txt); }
+.bandera.medusas { background: #331E3D; color: #E2A8FF; }
+[data-theme="light"] .bandera.verde { background: #DCF5E7; color: #0C5E34; }
+[data-theme="light"] .bandera.medusas { background: #F3E4FA; color: #681C8C; }
+
+.seguridad-lista { display: flex; flex-direction: column; gap: 8px; }
+.seguridad-lista .boton.sec { min-height: 44px; justify-content: space-between; text-align: left; font-size: 14px; font-weight: 500; }
+.seguridad-lista small { display: block; color: var(--suave); font-weight: 400; font-size: 12px; }
+.emergencias-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.emergencias-row a { min-height: 42px; padding: 6px 10px; border-radius: 10px; background: var(--hundido); border: 1px solid var(--borde); text-decoration: none; color: var(--texto); font-size: 13px; font-weight: 600; display: flex; align-items: center; justify-content: center; gap: 6px; text-align: center; }
+
 /* lista de lugares */
 .seccion { padding: 20px 20px 0; display: flex; flex-direction: column; gap: 10px; }
 .lugar-fila { display: flex; align-items: stretch; border-radius: 14px; background: var(--tarjeta); border: 1px solid var(--borde); overflow: hidden; }
@@ -243,8 +265,8 @@ h2 { margin: 0; font: 600 20px/1.2 var(--estrecha); letter-spacing: .04em; text-
 .ola.n1 { background: var(--ambar-fondo); } .ola.n1 strong { color: var(--ambar); } .ola.n1 span { color: var(--ambar-txt); }
 .ola.n2 { background: var(--coral-fondo); } .ola.n2 strong { color: var(--coral); } .ola.n2 span { color: var(--coral-txt); }
 .lugar-cuerpo { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.lugar-tit { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
-.lugar-tit strong.nom { font-size: 16px; color: var(--blanco); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lugar-tit { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; min-width: 0; }
+.lugar-tit strong.nom { font-size: 16px; line-height: 1.25; color: var(--blanco); }
 .etq-tipo { flex: none; font-size: 11px; padding: 1px 6px; border-radius: 6px; background: var(--hundido); border: 1px solid var(--borde); color: var(--claro); font-weight: 500; }
 .lugar-sub { font-size: 13px; color: var(--suave); display: flex; flex-wrap: wrap; gap: 2px 6px; line-height: 1.3; }
 .lugar-sub .sep { opacity: .55; }
@@ -284,6 +306,7 @@ h2 { margin: 0; font: 600 20px/1.2 var(--estrecha); letter-spacing: .04em; text-
 .boton svg { width: 18px; height: 18px; }
 .boton.sec { background: var(--tarjeta); border: 1px solid var(--borde-btn); color: var(--blanco); }
 .filtros-cam { padding: 4px 20px 0; display: flex; flex-direction: column; gap: 8px; }
+.filtros-cam .chips { flex-wrap: wrap; overflow-x: visible; padding-bottom: 0; }
 .buscador { width: 100%; min-height: 44px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--borde-btn); background: var(--tarjeta); color: var(--blanco); font-size: 15px; }
 .buscador::placeholder { color: var(--suave); }
 .grid-camaras { display: flex; flex-direction: column; gap: 10px; }

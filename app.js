@@ -65,6 +65,7 @@ const ICO = {
   sol: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>',
   luna: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
   alerta: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0zM12 9v4M12 17h.01"/></svg>',
+  coche: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17h14v-5l-2-5H7l-2 5v5z"/><circle cx="7.5" cy="17.5" r="1.5"/><circle cx="16.5" cy="17.5" r="1.5"/></svg>',
 };
 const CIELO = {
   0: "Despejado", 1: "Poco nuboso", 2: "Nubes y claros", 3: "Cubierto", 45: "Niebla", 48: "Niebla",
@@ -298,7 +299,7 @@ function resumenMarea(est) {
 function graficoOleaje(mar, tiempo) {
   const alt = mar.wave_height || [], dir = mar.wave_direction || [], per = mar.wave_period || [], paso = mar.paso || 3;
   const validos = alt.filter((v) => v != null);
-  const t0 = new Date(mar.t0).getTime(), W = 330, A = W - 30, base = 96, H = 82, n = alt.length;
+  const t0 = new Date(mar.t0).getTime(), W = 330, A = W - 34, base = 96, H = 82, n = alt.length;
   if (!n || !validos.length) return '<p class="nota">Sin previsión de oleaje.</p>';
   const maxv = Math.max(1, ...validos);
   const minv = Math.min(...validos);
@@ -308,8 +309,9 @@ function graficoOleaje(mar, tiempo) {
   let escala = "";
   for (let v = step; v <= tope + 1e-9; v += step) {
     const yy = y(v).toFixed(1);
-    escala += `<line x1="0" y1="${yy}" x2="${A}" y2="${yy}" stroke="var(--eje)" stroke-dasharray="${Math.abs(v - Math.round(v)) < 1e-9 ? "4 3" : "1 4"}"></line>
-      <text x="${A + 5}" y="${(Number(yy) + 3.5).toFixed(1)}" font-size="10.5" fill="var(--suave)">${num(v, step < 1 ? 1 : 0)}</text>`;
+    const es1m = Math.abs(v - 1) < 1e-9;
+    escala += `<line x1="0" y1="${yy}" x2="${A}" y2="${yy}" stroke="${es1m ? "var(--ambar)" : "var(--eje)"}" stroke-opacity="${es1m ? "0.45" : "1"}" stroke-dasharray="${Math.abs(v - Math.round(v)) < 1e-9 ? "4 3" : "1 4"}"></line>
+      <text x="${A + 5}" y="${(Number(yy) + 3.5).toFixed(1)}" font-size="10.5" fill="${es1m ? "var(--ambar)" : "var(--suave)"}"${es1m ? ' font-weight="600"' : ""}>${es1m ? "1 m" : num(v, step < 1 ? 1 : 0)}</text>`;
   }
   escala += `<text x="${A + 5}" y="${base + 3.5}" font-size="10.5" fill="var(--suave)">0</text>`;
   let barras = "", flechas = "", dias = "", separadores = "", hits = "";
@@ -335,11 +337,9 @@ function graficoOleaje(mar, tiempo) {
       prev = k;
     }
   }
-  const y1m = y(1);
-  const etq1m = `<g pointer-events="none"><rect x="2" y="${(y1m - 14).toFixed(1)}" width="26" height="12" rx="3" fill="var(--tarjeta-2)" fill-opacity="0.9"></rect><text x="4" y="${(y1m - 4.5).toFixed(1)}" font-size="10" fill="var(--suave)" font-weight="600">1 m</text></g>`;
   return `<div class="grafico-env"><svg class="grafico" viewBox="0 0 ${W} 146" role="img" aria-label="Altura de ola cada ${paso} horas durante 3 días, entre ${num(minv)} y ${num(maxv)} metros" font-family="Barlow, sans-serif">
     ${escala}<line x1="0" y1="${base}" x2="${A}" y2="${base}" stroke="var(--eje-fuerte)"></line>
-    ${separadores}${barras}${etq1m}
+    ${separadores}${barras}
     <g stroke="var(--claro)" stroke-width="1.6" fill="none" stroke-linecap="round">${flechas}</g>${dias}${hits}</svg>
     <div class="grafico-tip" data-oleaje-out><span>Toca una barra para ver hora, periodo y viento</span></div></div>`;
 }
@@ -477,10 +477,53 @@ function avisosLugar(l) {
   }
   return l.avisos || [];
 }
+function accesosLugar(l) {
+  if (!Array.isArray(l.accesoIds) || !Array.isArray(estado.accesos)) return [];
+  const mapaAc = new Map(estado.accesos.map((a) => [a.id, a]));
+  return l.accesoIds.map((ref) => {
+    const id = typeof ref === "string" ? ref : ref.id;
+    const item = mapaAc.get(id);
+    if (!item) return null;
+    return typeof ref === "object" && ref.km != null ? { ...item, km: ref.km } : item;
+  }).filter(Boolean);
+}
+function badgeBandera(b) {
+  if (!b) return "";
+  const color = typeof b === "string" ? b.toLowerCase() : (b.color || "").toLowerCase();
+  if (!color) return "";
+  const textos = { verde: "Bandera verde", amarilla: "Bandera amarilla", roja: "Bandera roja", medusas: "Medusas" };
+  const txt = (typeof b === "object" && b.texto) ? b.texto : (textos[color] || `Bandera ${color}`);
+  const cls = ["verde", "amarilla", "roja", "medusas"].includes(color) ? color : "amarilla";
+  return `<span class="bandera ${cls}">${esc(txt)}</span>`;
+}
 function bloqueAvisos(avisos, max = 2, detalle = false) {
   return avisos.slice(0, max).map((a) => `<section class="aviso ${esc(a.nivel)} ${a.ahora ? "" : "previsto"}">${ICO.aviso}
     <div><strong>${a.ahora ? "" : "Previsto: "}Aviso ${esc(a.nivel)} por ${esc((a.fenomeno || "").toLowerCase())}</strong>
     <span>${esc(a.zonaNombre)}, ${a.ahora ? "hasta " + fmtFecha(a.fin) : fmtFecha(a.inicio) + " → " + fmtFecha(a.fin)}.${detalle && a.texto ? " " + esc(a.texto) : ""}</span></div></section>`).join("");
+}
+function bloqueAccesos(lista, max = 2) {
+  if (!lista.length) return "";
+  return lista.slice(0, max).map((a) => {
+    const grave = a.nivel >= 2 || a.categoria === "corte" || a.categoria === "accidente";
+    const dist = a.km != null ? ` · a ${num(a.km)}\u00A0km` : "";
+    const tit = [a.via, a.titulo].filter(Boolean).join(" · ");
+    return `<section class="aviso acceso ${grave ? "grave" : ""}">${ICO.coche}
+      <div><strong>Incidencia en accesos${tit ? `: ${esc(tit)}` : ""}${dist}</strong>
+      <span>${esc(a.detalle || "")}</span>
+      <br><a class="aviso-link" href="https://mobilityastur.github.io/carretera/" target="_blank" rel="noopener">Ver tráfico en Carretera ↗</a></div></section>`;
+  }).join("");
+}
+function bloqueSeguridad() {
+  return `<section class="tarjeta lisa"><div class="cab"><h2>Seguridad y consulta oficial</h2><small>enlaces externos</small></div>
+    <div class="seguridad-lista">
+      <a class="boton sec" href="https://medusapp.net/" target="_blank" rel="noopener"><span>Medusas y carabela portuguesa<small>Mapa ciudadano de avistamientos en MedusApp</small></span>${ICO.fuera}</a>
+      <a class="boton sec" href="https://portus.puertos.es/" target="_blank" rel="noopener"><span>Boyas reales en tiempo real (Portus)<small>Puertos del Estado · Cabo Peñas y Gijón</small></span>${ICO.fuera}</a>
+      <a class="boton sec" href="https://www.112asturias.es/estado-playas" target="_blank" rel="noopener"><span>Banderas y salvamento en temporada<small>112 Asturias / SEPA (campaña de verano)</small></span>${ICO.fuera}</a>
+    </div>
+    <div class="emergencias-row">
+      <a href="tel:112">Emergencias 112</a>
+      <a href="tel:900202202">Salvamento Marítimo</a>
+    </div></section>`;
 }
 const estacion = (id) => estado.mareas?.[id];
 function ahoraMar(l, ahoraMs = Date.now()) {
@@ -511,6 +554,7 @@ function ahoraMar(l, ahoraMs = Date.now()) {
 function pie() {
   return `<p class="fuentes">Mareas: <a href="https://armada.defensa.gob.es/ihm/" target="_blank" rel="noopener">Instituto Hidrográfico de la Marina</a> (horas y alturas oficiales; la curva entre ellas es aproximada) ·
     Avisos y playas: <a href="https://www.aemet.es/" target="_blank" rel="noopener">AEMET</a> ·
+    Accesos: <a href="https://mobilityastur.github.io/carretera/" target="_blank" rel="noopener">Carretera (DGT)</a> ·
     Oleaje y tiempo: <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> (modelos de Météo-France, DWD y ECMWF). El oleaje es un modelo de 5–9 km: orientativo para cada tramo de costa, no para una playa concreta. No sirve para navegar.</p>`;
 }
 
@@ -521,7 +565,7 @@ function tarjetaLugar(l) {
   const fav = esFav(l.id);
   const est = estacion(l.marea);
 
-  let badges = "";
+  let badges = badgeBandera(l.bandera);
   let partes = [l.municipio];
   if (modo === "surf") {
     const vr = vientoRelativo(a.vientoDir, a.viento, l.orientacion);
@@ -562,10 +606,12 @@ function vistaInicio() {
   if (!estacionInicio || !ids.includes(estacionInicio)) estacionInicio = ids.includes(ESTACION_ZONA[zona]) ? ESTACION_ZONA[zona] : ids[0];
   const est = estacion(estacionInicio);
   const avisos = (estado.avisos || []).filter((a) => a.zonas.includes(zona));
+  const accesosZona = (estado.accesos || []).filter((a) => (a.zonas || []).includes(zona)
+    && (["accidente", "corte"].includes(a.categoria) || a.nivel >= 2));
   const rm = est ? resumenMarea(est) : null;
   const coef = est ? coeficienteMarea(est) : null;
   const favoritos = favs.map((id) => estado.lugares.find((l) => l.id === id)).filter(Boolean);
-  let html = cabecera("Costa de Asturias") + bloqueAvisos(avisos) +
+  let html = cabecera("Costa de Asturias") + bloqueAvisos(avisos) + bloqueAccesos(accesosZona, 1) +
     `<nav class="segmento" aria-label="Zona de costa">${estado.zonas.map((z) => `<button type="button" data-zona="${z.id}" aria-pressed="${z.id === zona}">${esc(z.nombre)}</button>`).join("")}</nav>` +
     bloqueModos();
   if (favoritos.length) {
@@ -668,9 +714,11 @@ function vistaLugar(id) {
   const a = ahoraMar(l), est = estacion(l.marea), zonaNom = estado.zonas.find((z) => z.id === l.zona)?.nombre || "";
   const nv = nivelOla(a.ola), fav = esFav(l.id), coef = est ? coeficienteMarea(est) : null;
   const btnFav = `<button type="button" class="btn-ico btn-fav" data-fav="${esc(l.id)}" aria-pressed="${fav}" aria-label="${fav ? "Quitar de favoritos" : "Añadir a favoritos"}" title="Favorito">${ICO.estrella}</button>`;
+  const banderaHtml = badgeBandera(l.bandera);
   let html = cabecera(l.nombre, `<a class="atras" href="#/">${ICO.atras}Costa ${esc(zonaNom.toLowerCase())}</a>`,
-    `${esc(l.municipio)} · marea de referencia: ${esc(est?.nombre || "—")}`, btnFav);
+    `${esc(l.municipio)} · marea de referencia: ${esc(est?.nombre || "—")}${banderaHtml ? ` ${banderaHtml}` : ""}`, btnFav);
   html += bloqueAvisos(avisosLugar(l), 3, true);
+  html += bloqueAccesos(accesosLugar(l), 3);
   html += `<section class="cuadros">
     <div class="destacado n${nv}"><span>Oleaje</span><strong>${num(a.ola)}\u00A0m</strong><span>del ${rumbo(a.olaDir)} · ${num(a.olaPer, 0)}\u00A0s</span></div>
     <div><span>Agua</span><strong>${num(a.agua, 0)}\u00A0°C</strong><span>superficie</span></div>
@@ -714,7 +762,7 @@ function vistaLugar(id) {
     ? `<span class="nota">En directo en la web de ${esc([...new Set(cams.map((c) => c.fuente))].join(" y "))}; se abre aparte.</span>
        ${cams.map((c) => `<a class="boton ${cams.length > 1 ? "sec" : ""}" href="${esc(c.url)}" target="_blank" rel="noopener" style="justify-content:space-between">${esc(c.nombre)} ${ICO.fuera}</a>`).join("")}`
     : `<span class="nota">Todavía no tenemos una webcam pública para este lugar.</span>`}</div></section>`;
-  html += pie();
+  html += bloqueSeguridad() + pie();
   vista.innerHTML = html;
   vista.querySelectorAll("[data-fav]").forEach((b) => b.addEventListener("click", () => toggleFav(b.dataset.fav)));
   enlazarModos();
@@ -943,5 +991,7 @@ if (typeof module !== "undefined" && module.exports) {
     tendenciaPresion,
     peligroPedrero,
     avisosLugar,
+    accesosLugar,
+    badgeBandera,
   };
 }

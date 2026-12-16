@@ -272,16 +272,20 @@ class TestCacheYAgrupacion(unittest.TestCase):
         }]
 
         with patch.object(actualizar, "leer_mareas", return_value=mareas), \
-             patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]):
+             patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]), \
+             patch.object(actualizar, "leer_accesos", return_value=[]):
             e1, c1, f1 = actualizar.construir_estado(conf, previo={}, clave="", ahora=ahora)
 
         self.assertEqual(e1["mareas"]["6"]["amp100"], 3.95)
         self.assertIn("central", e1["sol"])
+        self.assertEqual(e1["accesos"], [])
         lug = e1["lugares"][0]
         self.assertEqual(lug["orientacion"], 355)
         self.assertIn("avisoIds", lug)
         self.assertNotIn("avisos", lug)
         self.assertNotIn("_sol", lug["tiempo"])
+        self.assertEqual(lug["accesoIds"], [])
+        self.assertIsNone(lug["bandera"])
         self.assertEqual(len(lug["mar"]["sea_surface_temperature"]), 1)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -293,13 +297,77 @@ class TestCacheYAgrupacion(unittest.TestCase):
 
             ahora2 = ahora + timedelta(minutes=30)
             with patch.object(actualizar, "leer_mareas", side_effect=AssertionError("No debe llamar IHM")), \
-                 patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]):
+                 patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]), \
+                 patch.object(actualizar, "leer_accesos", return_value=[]):
                 e2, _, _ = actualizar.construir_estado(conf, previo=prev_gz, clave="", ahora=ahora2)
             self.assertTrue(e2["fuentes"]["mareas"].get("cache"))
             self.assertEqual(e2["mareas"]["6"]["amp100"], 3.95)
             self.assertTrue(actualizar.debe_omitir_push(e2, est_prev, ahora2))
             self.assertFalse(actualizar.debe_omitir_push(e2, est_prev, ahora + timedelta(minutes=60)))
 
+        with tempfile.TemporaryDirectory() as tmp_mig:
+            pm = Path(tmp_mig)
+            (pm / "cache.json.gz").write_bytes(b"")
+            (pm / "cache.json").write_text(json.dumps({"_cache": c1, "fuentes": f1}), encoding="utf-8")
+            prev_mig, _ = actualizar.leer_cache_previo(pm)
+            self.assertIn("mareas", prev_mig.get("_cache", {}))
+
+    def test_accesos_carretera_filtrado_distancia_y_aislamiento_fallo(self):
+        ahora = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+        carretera_payload = {
+            "zonas": [
+                {
+                    "id": "a8-oriente",
+                    "incidencias": [
+                        {"id": "1", "nivel": 2, "categoria": "accidente", "titulo": "Accidente", "detalle": "km 385 · Gijón", "via": "A-8", "lat": 43.52, "lon": -5.66},
+                        {"id": "2", "nivel": 1, "categoria": "obras", "titulo": "Obras leves", "detalle": "km 380", "via": "A-8", "lat": 43.52, "lon": -5.65},
+                        {"id": "3", "nivel": 2, "categoria": "corte", "titulo": "Carretera cortada", "detalle": "Pajares", "via": "N-630", "lat": 42.99, "lon": -5.76},
+                    ],
+                },
+                {
+                    "id": "a66",
+                    "incidencias": [
+                        {"id": "1", "nivel": 2, "categoria": "accidente", "titulo": "Accidente", "detalle": "km 385 · Gijón", "via": "A-8", "lat": 43.52, "lon": -5.66},
+                    ],
+                },
+            ]
+        }
+        with patch.object(actualizar, "json_url", return_value=carretera_payload):
+            incs = actualizar.leer_accesos()
+        # Se descarta la obra nivel 1 y se deduplica el id="1"
+        self.assertEqual({i["id"] for i in incs}, {"1", "3"})
+
+        conf = {
+            "zonas": [{"id": "central", "nombre": "Central"}],
+            "estacionesMarea": [{"id": "6", "nombre": "Gijón", "lat": 43.558, "lon": -5.698, "amp100": 3.95}],
+            "lugares": [{
+                "id": "san-lorenzo", "nombre": "Playa de San Lorenzo", "tipo": "playa",
+                "municipio": "Gijón", "zona": "central", "lat": 43.544, "lon": -5.654, "marea": "6",
+            }],
+        }
+        mareas = self._mareas_ejemplo(ahora)
+        horas = self._horas_con_pasado(ahora)
+        mock_mar = [{"hourly": {"time": horas, **{v: [1.5] * len(horas) for v in actualizar.VARS_MAR}}}]
+        mock_tie = [{"hourly": {"time": horas, **{v: [15.0] * len(horas) for v in actualizar.VARS_TIEMPO}}}]
+
+        with patch.object(actualizar, "leer_mareas", return_value=mareas), \
+             patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]), \
+             patch.object(actualizar, "leer_accesos", return_value=incs):
+            est, _, _ = actualizar.construir_estado(conf, previo={}, clave="", ahora=ahora)
+        # Solo entra id="1" (~2.7 km de San Lorenzo); id="3" (Pajares, >60 km) queda fuera
+        self.assertEqual([a["id"] for a in est["accesos"]], ["1"])
+        self.assertEqual([r["id"] for r in est["lugares"][0]["accesoIds"]], ["1"])
+
+        # Si falla leer_accesos, no rompe mareas/mar/tiempo
+        with patch.object(actualizar, "leer_mareas", return_value=mareas), \
+             patch.object(actualizar, "open_meteo", side_effect=[mock_mar, mock_tie]), \
+             patch.object(actualizar, "leer_accesos", side_effect=RuntimeError("timeout carretera")):
+            est_err, _, _ = actualizar.construir_estado(conf, previo={}, clave="", ahora=ahora)
+        self.assertFalse(est_err["fuentes"]["accesos"]["ok"])
+        self.assertTrue(est_err["fuentes"]["mar"]["ok"])
+        self.assertEqual(est_err["accesos"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
+

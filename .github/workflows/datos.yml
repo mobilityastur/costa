@@ -29,9 +29,14 @@ jobs:
         run: |
           mkdir -p previo
           if git fetch --depth=1 origin datos; then
-            git show origin/datos:cache.json.gz > previo/cache.json.gz 2>/dev/null || \
-              git show origin/datos:cache.json > previo/cache.json 2>/dev/null || true
-            git show origin/datos:estado.json > previo/estado.json 2>/dev/null || true
+            if git cat-file -e origin/datos:cache.json.gz 2>/dev/null; then
+              git show origin/datos:cache.json.gz > previo/cache.json.gz
+            elif git cat-file -e origin/datos:cache.json 2>/dev/null; then
+              git show origin/datos:cache.json > previo/cache.json
+            fi
+            if git cat-file -e origin/datos:estado.json 2>/dev/null; then
+              git show origin/datos:estado.json > previo/estado.json
+            fi
           fi
 
       - name: Descargar mareas, mar, tiempo y AEMET

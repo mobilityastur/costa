@@ -32,6 +32,9 @@ URL_MARINA = "https://marine-api.open-meteo.com/v1/marine"
 URL_TIEMPO = "https://api.open-meteo.com/v1/forecast"
 URL_AEMET_PLAYA = "https://opendata.aemet.es/opendata/api/prediccion/especifica/playa/{codigo}"
 URL_AEMET_AVISOS = "https://opendata.aemet.es/opendata/api/avisos_cap/ultimoelaborado/area/63"
+URL_CARRETERA = "https://raw.githubusercontent.com/mobilityastur/carretera/datos/estado.json"
+RADIO_ACCESOS_KM = 12.0
+CATEGORIAS_ACCESO = {"accidente", "corte", "meteo", "obstaculo", "retencion"}
 HORAS = 72  # 3 días de previsión
 PASO_GRAFICO = 3  # el gráfico de oleaje va cada 3 h
 REFRESCO_AEMET_PLAYAS = timedelta(hours=6)
@@ -111,6 +114,15 @@ def fecha(s):
 def distancia(a_lat, a_lon, b_lat, b_lon):
     x = (b_lon - a_lon) * math.cos(math.radians((a_lat + b_lat) / 2))
     return math.hypot(x, b_lat - a_lat)
+
+
+def distancia_km(a_lat, a_lon, b_lat, b_lon):
+    r = 6371.0
+    p1, p2 = math.radians(a_lat), math.radians(b_lat)
+    dp = math.radians(b_lat - a_lat)
+    dl = math.radians(b_lon - a_lon)
+    h = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.asin(min(1.0, math.sqrt(h)))
 
 
 def redondear(v, n=1):
@@ -461,6 +473,67 @@ def fusionar_banner(pares_lugar_avisos):
     return banner
 
 
+# ---------- accesos (Carretera) ----------
+
+def leer_accesos():
+    """Lee incidencias relevantes de movilidad desde mobilityastur/carretera."""
+    d = json_url(URL_CARRETERA)
+    vistos = {}
+    for z in d.get("zonas") or []:
+        for inc in z.get("incidencias") or []:
+            iid = str(inc.get("id") or "").strip()
+            lat, lon = inc.get("lat"), inc.get("lon")
+            if not iid or iid in vistos or lat is None or lon is None:
+                continue
+            cat = (inc.get("categoria") or "").lower()
+            nivel = inc.get("nivel") or 0
+            if cat not in CATEGORIAS_ACCESO and nivel < 2:
+                continue
+            vistos[iid] = {
+                "id": iid,
+                "nivel": nivel,
+                "categoria": cat,
+                "titulo": inc.get("titulo") or "",
+                "detalle": inc.get("detalle") or "",
+                "via": inc.get("via") or "",
+                "lat": float(lat),
+                "lon": float(lon),
+            }
+    return list(vistos.values())
+
+
+def accesos_para_lugares(lugares, incidencias, radio_km=RADIO_ACCESOS_KM):
+    """Asocia a cada lugar hasta 3 incidencias cercanas (< radio_km) y devuelve las activas deduplicadas."""
+    refs_por_lugar = []
+    usados = {}
+    for l in lugares:
+        cercanos = []
+        for inc in incidencias:
+            lat, lon = inc.get("lat"), inc.get("lon")
+            if lat is None or lon is None:
+                continue
+            km = distancia_km(l["lat"], l["lon"], lat, lon)
+            if km <= radio_km:
+                prio = 0 if inc.get("categoria") in ("accidente", "corte") else 1
+                cercanos.append((prio, -(inc.get("nivel") or 0), km, inc))
+        cercanos.sort(key=lambda x: (x[0], x[1], x[2]))
+        top = cercanos[:3]
+        refs = []
+        for _, _, km, inc in top:
+            iid = inc["id"]
+            refs.append({"id": iid, "km": round(km, 1)})
+            if iid not in usados:
+                usados[iid] = {**inc, "zonas": []}
+            if l["zona"] not in usados[iid]["zonas"]:
+                usados[iid]["zonas"].append(l["zona"])
+        refs_por_lugar.append(refs)
+    lista = sorted(
+        usados.values(),
+        key=lambda x: (0 if x.get("categoria") in ("accidente", "corte") else 1, -(x.get("nivel") or 0), x["via"], x["id"]),
+    )
+    return refs_por_lugar, lista
+
+
 # ---------- caché y comparación ----------
 
 def leer_cache_previo(dir_previo):
@@ -470,13 +543,13 @@ def leer_cache_previo(dir_previo):
     cache_gz = p / "cache.json.gz"
     cache_json = p / "cache.json"
     previo = {}
-    if cache_gz.exists():
+    if cache_gz.exists() and cache_gz.stat().st_size > 0:
         try:
             with gzip.open(cache_gz, "rt", encoding="utf-8") as f:
                 previo = json.load(f)
         except Exception:  # noqa: BLE001
             previo = {}
-    elif cache_json.exists():
+    if not previo and cache_json.exists():
         try:
             previo = json.loads(cache_json.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
@@ -532,7 +605,7 @@ def construir_estado(conf, previo=None, clave="", ahora=None):
         cache[nombre] = cache_prev.get(nombre)
 
     tareas = {}
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         ant_mareas = fuentes_prev.get("mareas", {})
         if mareas_vigentes(cache_prev.get("mareas"), estaciones, ant_mareas.get("hora"), ahora):
             cache["mareas"] = cache_prev["mareas"]
@@ -560,6 +633,7 @@ def construir_estado(conf, previo=None, clave="", ahora=None):
                 ahora=ahora,
             ),
         )
+        tareas["accesos"] = pool.submit(ejecutar_fuente, "accesos", leer_accesos)
         if clave:
             tareas["avisos"] = pool.submit(ejecutar_fuente, "avisos", lambda: leer_avisos(clave, ahora=ahora))
 
@@ -621,6 +695,8 @@ def construir_estado(conf, previo=None, clave="", ahora=None):
     tiempo = cache.get("tiempo") or [None] * len(lugares)
     avisos = cache.get("avisos") or []
     playas = cache.get("playas") or {}
+    accesos_raw = cache.get("accesos") or []
+    acceso_refs, accesos_estado = accesos_para_lugares(lugares, accesos_raw)
 
     sol_candidatos = {}
     pares_banner = []
@@ -646,6 +722,8 @@ def construir_estado(conf, previo=None, clave="", ahora=None):
             "aemet": playas.get(l.get("aemet")) if l.get("aemet") else None,
             "tieneAemet": bool(l.get("aemet")),
             "avisoIds": [id_aviso(a) for a in av],
+            "accesoIds": acceso_refs[i],
+            "bandera": None,
         }
         for opt in ("orientacion", "mareaOptima", "fondo"):
             if opt in l:
@@ -661,6 +739,7 @@ def construir_estado(conf, previo=None, clave="", ahora=None):
         "mareas": mareas,
         "sol": sol,
         "avisos": banner,
+        "accesos": accesos_estado,
         "lugares": sal_lugares,
     }
     return estado, cache, fuentes
